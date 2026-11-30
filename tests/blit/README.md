@@ -21,6 +21,16 @@ clean run proves the copy datapath end to end (the kernel-free
 - at least one RGBA blit ran against the model.
 - the Porter-Duff **clear-mode blend** zeroes every pixel (`blend_clear_warn=0`)
   — g2d verifies this, so it validates the alpha-blend (BlitBlend9) math.
+- every other blend case matches g2d's oracles (`blend_fail=0`): the
+  Porter-Duff modes (SRC, DST, SRC/DST OVER, IN, OUT, ATOP, XOR), global alpha
+  and premultiplied alpha.
+- 90/180/270 degree rotation and horizontal/vertical flips (`rot_flip_fail=0`).
+- sub-rectangle blits leave every pixel outside the rectangle untouched
+  (`rect_fail=0`), and `g2d_clear` writes the colour, whole buffer and
+  rectangle (`clear_fail=0`).
+
+`g2d_basic_test` only times its resize, rotate-with-resize and YUV rotation
+cases; the model skips YUV sources on FetchRot9.
 
 ## Colour conversion — `run-convert.sh`
 
@@ -53,10 +63,10 @@ the destination back and self-checks. The model detects an HScaler9/VScaler9 in
 the pipeline (pixengcfg CLKEN) and nearest-neighbour scales FetchDecode9's source
 rect to the Store9 destination rect; the harness asserts `SCALE: PASS`.
 
-Rotation is **not modelled yet** (reported informationally): libg2d implements a
-G2D rotate as a sequence of tiled FetchRot9 strips (each with its own source base
-and destination offset, no single rotate flag), which the blit model does not
-replay. Needs an aarch64 cross compiler (`CC=`, default `aarch64-linux-gnu-gcc`);
+Rotation is reported informationally here; `run.sh` checks it through
+`g2d_basic_test`. libg2d rotates in 16-line FetchRot9 strips, each with its own
+source base and destination offset, using FetchRot9's FRAMERESAMPLING (negative
+deltas, SWAPDIRECTION) and LAYEROFFSET. Needs an aarch64 cross compiler (`CC=`, default `aarch64-linux-gnu-gcc`);
 SKIPs if absent or no BSP `libg2d`.
 
 ```

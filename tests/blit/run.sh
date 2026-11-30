@@ -115,6 +115,10 @@ echo "copy_fail=$(grep -c 'not copied' /tmp/g2d.log)"
 echo "cache_fail=$(grep -c 'cache_op error' /tmp/g2d.log)"
 echo "blits_ran=$(grep -c 'RGBA->RGBA' /tmp/g2d.log)"
 echo "blend_clear_warn=$(grep -c 'not zero in clear mode' /tmp/g2d.log)"
+echo "rect_fail=$(grep -c 'Expected value' /tmp/g2d.log)"
+echo "clear_fail=$(grep -c 'Clear color' /tmp/g2d.log)"
+echo "blend_fail=$(grep -cE 'is incorrect|are not same' /tmp/g2d.log)"
+echo "rot_flip_fail=$(grep -c 'value should be' /tmp/g2d.log)"
 echo "=== G2D-E2E-DONE ==="
 /bin/busybox poweroff -f
 INIT
@@ -142,6 +146,14 @@ pass=1
 # g2d verifies Porter-Duff CLEAR: every pixel must be zero after a clear-mode
 # blend. A non-zero count means the alpha-blend math is wrong.
 [ "$(get blend_clear_warn)" = 0 ] || { echo "  MISS blend clear-mode non-zero"; pass=0; }
+# Sub-rectangle blits and g2d_clear must leave every pixel outside the
+# rectangle alone and write the colour in R,G,B,A byte order.
+[ "$(get rect_fail)" = 0 ]  || { echo "  MISS sub-rectangle blit wrong"; pass=0; }
+[ "$(get clear_fail)" = 0 ] || { echo "  MISS g2d_clear wrong"; pass=0; }
+# Every blend case: the Porter-Duff modes, global alpha, premultiplied alpha.
+[ "$(get blend_fail)" = 0 ] || { echo "  MISS alpha blend wrong"; pass=0; }
+# 90/180/270 degree rotation and horizontal/vertical flips.
+[ "$(get rot_flip_fail)" = 0 ] || { echo "  MISS rotation/flip wrong"; pass=0; }
 
 [ "$pass" = 1 ] && {
     echo "PASS: 2D blit copy + fill + alpha-blend validated through G2D"; exit 0; }
