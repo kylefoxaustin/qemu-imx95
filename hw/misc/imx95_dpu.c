@@ -267,44 +267,90 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_FD9_SRCBUFDIM0      0x9003c   /* [13:0] w-1; [29:16] h-1 */
 #define BLIT_FD9_CONSTANTCOLOR0  0x90054   /* fill colour (RGBA, 8b/comp) */
 #define BLIT_FD9_LAYERPROPERTY0  0x90058   /* bit31 SOURCEBUFFERENABLE */
+/*
+ * FRAMEDIMENSIONS: the size of the frame FetchDecode9 feeds down the pipeline,
+ * (w-1) | (h-1)<<16, and so the size of the blit. For a sub-rectangle libg2d
+ * points BASEADDRESS0 (and the Store9 base) at the rectangle's first pixel,
+ * leaves SOURCEBUFFERDIMENSION0 / DESTINATIONBUFFERDIMENSION at the whole
+ * buffer and puts the rectangle size here (and in the clip window, 0x90050).
+ */
+#define BLIT_FD9_FRAMEDIM        0x90060
 
 /*
- * BlitBlend9: Porter-Duff alpha blend (sub-block 0x70000). When the pixengcfg
- * routes the source through BlitBlend9 (CLKEN set in its PIXENGCFG dynamic reg)
- * the blit blends the source (FetchDecode9) with the destination's current
- * contents: out = src*Fsrc + dst*Fdst, per channel. The per-channel blend-
- * function registers carry the source factor in [3:0] and the destination
- * factor in [11:8], using the g2d_blend_func enum (ZERO=0, ONE=1, SRC_ALPHA=2,
- * 1-SRC_ALPHA=3, DST_ALPHA=4, 1-DST_ALPHA=5). CLEAR = both ZERO -> output 0.
+ * BlitBlend9: alpha blend (sub-block 0x70000). When the pixengcfg routes the
+ * source through BlitBlend9 (CLKEN set in its PIXENGCFG dynamic reg) and its
+ * CONTROL MODE bit is set, the blit blends the source (FetchDecode9, the
+ * primary input) with the destination's current contents (FetchRot9, the
+ * secondary input): out = src*Fsrc OP dst*Fdst, per channel. With MODE clear
+ * the unit is neutral and passes the source through.
+ *
+ * Each channel has its own blend-function register holding two OpenGL
+ * blend-factor codes, the source factor in [15:0] and the destination factor
+ * in [31:16] (GL_ZERO, GL_ONE, GL_SRC_ALPHA = 0x302, ...), and BLENDMODE1/2
+ * hold one OpenGL blend equation per channel (GL_FUNC_ADD = 0x8006). Observed
+ * in libg2d-dpu command lists: SRC = 0x00000001, DST = 0x00010000, SRC_OVER =
+ * 0x03030001, XOR = 0x03030305, with both mode registers 0x80068006.
  */
 #define BLIT_PIXENGCFG_BLEND9_DYN 0x71008
-#define BLIT_BLEND9_COLORFUNC    0x70018   /* red; green/blue mirror it */
-#define BLIT_BLEND9_ALPHAFUNC    0x70024
+#define BLIT_BLEND9_CONTROL      0x7000c   /* bit0 MODE: 0 neutral, 1 blend */
+#define BLIT_BLEND9_CONSTCOLOR   0x70014   /* R[31:24] G[23:16] B[15:8] A */
+#define BLIT_BLEND9_REDFUNC      0x70018   /* + 4 * channel (R, G, B, A) */
+#define BLIT_BLEND9_BLENDMODE1   0x70028   /* red [15:0], green [31:16] */
+#define BLIT_BLEND9_BLENDMODE2   0x7002c   /* blue [15:0], alpha [31:16] */
+#define BLIT_BLEND9_MODE_BLEND   (1u << 0)
 #define BLIT_BLEND9_CLKEN(v)     (((v) >> 24) & 0x3)   /* PIXENGCFG CLKEN */
-#define BLIT_BLEND_SRC_FUNC(v)   ((v) & 0xf)
-#define BLIT_BLEND_DST_FUNC(v)   (((v) >> 8) & 0xf)
+#define BLIT_BLEND_SRC_FUNC(v)   ((v) & 0xffff)
+#define BLIT_BLEND_DST_FUNC(v)   ((v) >> 16)
+
+/* OpenGL blend-factor and blend-equation codes used by BlitBlend9. */
+#define GL_ZERO                     0x0000
+#define GL_ONE                      0x0001
+#define GL_SRC_COLOR                0x0300
+#define GL_ONE_MINUS_SRC_COLOR      0x0301
+#define GL_SRC_ALPHA                0x0302
+#define GL_ONE_MINUS_SRC_ALPHA      0x0303
+#define GL_DST_ALPHA                0x0304
+#define GL_ONE_MINUS_DST_ALPHA      0x0305
+#define GL_DST_COLOR                0x0306
+#define GL_ONE_MINUS_DST_COLOR      0x0307
+#define GL_SRC_ALPHA_SATURATE       0x0308
+#define GL_CONSTANT_COLOR           0x8001
+#define GL_ONE_MINUS_CONSTANT_COLOR 0x8002
+#define GL_CONSTANT_ALPHA           0x8003
+#define GL_ONE_MINUS_CONSTANT_ALPHA 0x8004
+#define GL_FUNC_ADD                 0x8006
+#define GL_MIN                      0x8007
+#define GL_MAX                      0x8008
+#define GL_FUNC_SUBTRACT            0x800a
+#define GL_FUNC_REVERSE_SUBTRACT    0x800b
 
 /*
  * Blit scaling: a transforming blit routes FetchDecode9 -> HScaler9 (0xb0000)
  * -> VScaler9 (0xc0000) -> Store9. Each scaler's pixengcfg DYNAMIC (+0x1008)
- * CLKEN [25:24] is set when it is in the pipeline; the src/dst dimension regs
- * then carry the scale ratio (we nearest-neighbour scale src dims -> dst dims).
- * (Rotation routes through FetchRot9 (0x80000) but is not modelled: libg2d does
- * it as tiled FetchRot9 strips with no single rotate flag to detect.)
+ * CLKEN [25:24] is set when it is in the pipeline; a scaler in scaling mode
+ * (CONTROL below) resizes the frame to its OUTPUT_SIZE (nearest neighbour).
  */
 #define BLIT_HSCALER9_DYN   0xb1008
 #define BLIT_VSCALER9_DYN   0xc1008
 #define BLIT_SCALER_CLKEN(v) (((v) >> 24) & 0x3)
+/*
+ * Scaler CONTROL: MODE [0] (0 = neutral, 1 = scaling) and OUTPUT_SIZE [29:16]
+ * (size - 1). libg2d leaves both scalers clocked in every blit and sets MODE
+ * only when it scales, e.g. 0x003f0111 for a 32 -> 64 pixel upscale.
+ */
+#define BLIT_HSCALER9_CONTROL 0xb0014
+#define BLIT_VSCALER9_CONTROL 0xc0014
+#define BLIT_SCALER_ACTIVE(v) ((v) & 1u)
 
 /*
  * Rotation / format conversion route the source through FetchRot9 (0x80000)
  * instead of FetchDecode9: the Store9 source-select (PIXENGCFG_STORE9_DYNAMIC,
- * 0xe100c) then reads the FetchRot9 link id (0x05). libg2d does a rotate as a
- * sequence of 16-row source bands (its clip window), each transposed into a
- * 16-column destination strip — we replay one strip per Store9 trigger:
- *   dst[j][clipH-1-i] = src[i][j]  (a 90-degree CW rotation of the clip band).
- * Same case with a differing dst format (e.g. RGBA -> YUYV) is a colour-convert
- * (no transpose). FetchRot9 register layout from dpu95-blit-registers.h.
+ * 0xe100c) then reads the FetchRot9 link id (0x05). libg2d does a 90 or 270
+ * degree rotate as a sequence of 16-row source bands, one Store9 trigger each,
+ * and FetchRot9's FRAMERESAMPLING / LAYEROFFSET turn each band into a
+ * 16-column destination strip (see imx95_blit_fetch_line()). A YUV source on
+ * FetchRot9 (a rotate with colour conversion) is not modelled. FetchRot9
+ * register layout from dpu95-blit-registers.h.
  */
 #define BLIT_STORE9_SRCSEL        0xe100c
 #define BLIT_STORE9_SRC_FETCHROT9 0x05
@@ -312,7 +358,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_FR9_BASEADDRESS0     0x80020
 #define BLIT_FR9_BASEADDRESSMSB0  0x80024
 #define BLIT_FR9_SRCBUFATTR0      0x80030   /* [15:0] stride-1; [21:16] bpp */
-#define BLIT_FR9_CLIPWINDOWDIM    0x80048   /* W-1 | (H-1)<<16 (strip) */
 #define BLIT_FR9_LAYERPROPERTY0   0x80050
 
 /* Store9 — blit destination (sub-block 0xe0000) + the trigger */
@@ -320,7 +365,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_STORE9_BASEADDRESSMSB0 0xe0024
 #define BLIT_STORE9_DSTBUFATTR0     0xe0030   /* [15:0] stride-1; [21:16] b/px */
 #define BLIT_STORE9_DSTBUFDIM       0xe0054   /* [13:0] w-1; [29:16] h-1 */
-#define BLIT_STORE9_TRIGGER         0xe1014   /* PIXENGCFG_STORE9_TRIGGER */
+/*
+ * PIXENGCFG_STORE9_TRIGGER: SYNC_TRIGGER [0] starts the blit; libg2d writes
+ * TRIGGER_SEQUENCE_COMPLETE [4] after it (and in command lists that hold no
+ * blit), and that write must not run the blit again.
+ */
+#define BLIT_STORE9_TRIGGER         0xe1014
+#define BLIT_STORE9_SYNC_TRIGGER    (1u << 0)
 /*
  * NV12 (2-plane 4:2:0) conversion. Store9 writes plane 0 = Y (BASEADDRESS0,
  * 8bpp) and plane 1 = interleaved Cb,Cr (BASEADDRESS1, half-res). For the
@@ -334,6 +385,23 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_FE9_SRCBUFATTR0        0xa0020   /* [15:0] stride-1 */
 
 #define BLIT_SRCBUF_ENABLE       (1u << 31)
+#define BLIT_FR9_CONSTANTCOLOR0  0x8004c
+
+/*
+ * Fetch-unit LAYERPROPERTY alpha controls (FetchDecode9 source, FetchRot9
+ * destination read). The output alpha is the product of the enabled alpha
+ * sources (pixel alpha, the CONSTANTCOLOR alpha byte); RGB is multiplied by
+ * the product of the enabled RGB-alpha sources. libg2d sets ALPHASRC for a
+ * plain blit (0xc0000100), adds ALPHACONST + RGBALPHACONST for global alpha
+ * (0xc0002300) and RGBALPHASRC, on both source and destination, for a
+ * premultiplied blend (0xc0001100). The mask and transparency sources (bits
+ * 10, 11, 14, 15) are not modelled.
+ */
+#define BLIT_LP_ALPHASRC         (1u << 8)
+#define BLIT_LP_ALPHACONST       (1u << 9)
+#define BLIT_LP_RGBALPHASRC      (1u << 12)
+#define BLIT_LP_RGBALPHACONST    (1u << 13)
+#define BLIT_LP_ALPHA_MASK       0xff00u
 #define BLIT_ATTR_STRIDE(v)      (((v) & 0xffff) + 1)        /* bytes (n-1) */
 /*
  * BITSPERPIXEL lives at different bit positions in the two units: the
@@ -920,64 +988,227 @@ static const GraphicHwOps imx95_dpu_gfx_ops = {
  * First cut handles a same-format rectangular copy + fill honouring the source/
  * destination strides; ROP, alpha-blend and scaling come in later commits.
  */
-/* Porter-Duff blend factor (g2d_blend_func enum) as a numerator over 255. */
-static uint32_t blit_blend_factor(uint32_t f, uint8_t sa, uint8_t da)
+/*
+ * BlitBlend9 blend factor for channel @c (0..2 = R,G,B, 3 = A) as a numerator
+ * over 255. @sp/@dp are the source/destination pixels, @cc the constant colour,
+ * each as bytes R,G,B,A.
+ */
+static uint32_t blit_blend_factor(uint32_t f, int c, const uint8_t *sp,
+                                  const uint8_t *dp, const uint8_t *cc)
 {
-    switch (f & 0x7) {
-    case 0:  return 0;          /* G2D_ZERO */
-    case 1:  return 255;        /* G2D_ONE */
-    case 2:  return sa;         /* G2D_SRC_ALPHA */
-    case 3:  return 255 - sa;   /* G2D_ONE_MINUS_SRC_ALPHA */
-    case 4:  return da;         /* G2D_DST_ALPHA */
-    case 5:  return 255 - da;   /* G2D_ONE_MINUS_DST_ALPHA */
-    default: return 0;
+    switch (f) {
+    case GL_ZERO:                     return 0;
+    case GL_ONE:                      return 255;
+    case GL_SRC_COLOR:                return sp[c];
+    case GL_ONE_MINUS_SRC_COLOR:      return 255 - sp[c];
+    case GL_SRC_ALPHA:                return sp[3];
+    case GL_ONE_MINUS_SRC_ALPHA:      return 255 - sp[3];
+    case GL_DST_ALPHA:                return dp[3];
+    case GL_ONE_MINUS_DST_ALPHA:      return 255 - dp[3];
+    case GL_DST_COLOR:                return dp[c];
+    case GL_ONE_MINUS_DST_COLOR:      return 255 - dp[c];
+    case GL_SRC_ALPHA_SATURATE:
+        return c == 3 ? 255 : MIN(sp[3], 255 - dp[3]);
+    case GL_CONSTANT_COLOR:           return cc[c];
+    case GL_ONE_MINUS_CONSTANT_COLOR: return 255 - cc[c];
+    case GL_CONSTANT_ALPHA:           return cc[3];
+    case GL_ONE_MINUS_CONSTANT_ALPHA: return 255 - cc[3];
+    default:
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit blend factor 0x%x\n", f);
+        return 0;
     }
 }
 
+/* One channel of a BlitBlend9 blend, clamped to 0..255. */
+static uint8_t blit_blend_channel(uint32_t func, uint32_t mode, int c,
+                                  const uint8_t *sp, const uint8_t *dp,
+                                  const uint8_t *cc)
+{
+    /* Products over 255; sum before dividing, as g2d_basic_test does. */
+    int32_t s = sp[c] * blit_blend_factor(BLIT_BLEND_SRC_FUNC(func), c,
+                                          sp, dp, cc);
+    int32_t d = dp[c] * blit_blend_factor(BLIT_BLEND_DST_FUNC(func), c,
+                                          sp, dp, cc);
+    int32_t v;
+
+    switch (mode) {
+    case GL_FUNC_ADD:
+        v = (s + d) / 255;
+        break;
+    case GL_FUNC_SUBTRACT:
+        v = (s - d) / 255;
+        break;
+    case GL_FUNC_REVERSE_SUBTRACT:
+        v = (d - s) / 255;
+        break;
+    case GL_MIN:
+        v = MIN(sp[c], dp[c]);
+        break;
+    case GL_MAX:
+        v = MAX(sp[c], dp[c]);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit blend mode 0x%x\n", mode);
+        v = (s + d) / 255;
+        break;
+    }
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
 /*
- * FetchRot9 path (Store9 fed by FetchRot9): one rotated strip per trigger. The
- * clip window is a clipW x clipH source band; it is transposed 90 CW into a
- * clipH-wide x clipW-tall destination strip at the Store9 base. 32bpp only.
+ * Size of the blit: the frame FetchDecode9 produces, which for a sub-rectangle
+ * is smaller than the source and destination buffers (see BLIT_FD9_FRAMEDIM).
+ */
+/*
+ * Apply a fetch unit's LAYERPROPERTY alpha controls to a row of @w RGBA8888
+ * pixels (bytes R,G,B,A). @color is the unit's CONSTANTCOLOR0, alpha in
+ * [7:0]. A LAYERPROPERTY with no alpha control set at all passes the pixels
+ * through unchanged.
+ */
+static void blit_layer_alpha(uint8_t *row, uint32_t w, uint32_t prop,
+                             uint32_t color)
+{
+    uint32_t k = color & 0xff;
+
+    if (!(prop & BLIT_LP_ALPHA_MASK)) {
+        return;
+    }
+    for (uint32_t x = 0; x < w; x++) {
+        uint8_t *p = row + x * 4;
+        uint32_t a = (prop & BLIT_LP_ALPHASRC) ? p[3] : 255;
+        uint32_t m = (prop & BLIT_LP_RGBALPHASRC) ? p[3] : 255;
+
+        if (prop & BLIT_LP_ALPHACONST) {
+            a = a * k / 255;
+        }
+        if (prop & BLIT_LP_RGBALPHACONST) {
+            m = m * k / 255;
+        }
+        for (int c = 0; c < 3; c++) {
+            p[c] = p[c] * m / 255;
+        }
+        p[3] = a;
+    }
+}
+
+static void imx95_blit_frame_size(IMX95DPUState *s, uint32_t *w, uint32_t *h)
+{
+    uint32_t fdim = dpu_r(s, BLIT_FD9_FRAMEDIM);
+
+    *w = BLIT_DIM_W(fdim);
+    *h = BLIT_DIM_H(fdim);
+}
+
+/*
+ * The blit fetch units FetchDecode9 (source) and FetchRot9 (rotation source,
+ * and the destination read of a blend) share one register layout, FetchDecode9
+ * sitting 8 bytes higher in its block. Offsets from the unit base:
+ */
+#define BLIT_FU_FD9              0x90008
+#define BLIT_FU_FR9              0x80000
+#define BLIT_FU_BASEADDRESS0     0x20
+#define BLIT_FU_BASEADDRESSMSB0  0x24
+#define BLIT_FU_SRCBUFATTR0      0x30
+#define BLIT_FU_SRCBUFDIM0       0x34
+#define BLIT_FU_LAYEROFFSET0     0x40   /* X [14:0], Y [30:16], signed */
+#define BLIT_FU_CONSTANTCOLOR0   0x4c
+#define BLIT_FU_LAYERPROPERTY0   0x50
+#define BLIT_FU_FRAMEDIM         0x58
+/*
+ * FRAMERESAMPLING: DELTAX [17:12], DELTAY [23:18], signed with two fraction
+ * bits (0x04 = +1, 0x3c = -1), SWAPDIRECTION [24]; STARTX/STARTY [11:0] are
+ * sub-pixel start phases (always 0 from libg2d, ignored). Frame pixel (fx, fy)
+ * samples layer coordinate (fx * DELTAX, fy * DELTAY), or with SWAPDIRECTION
+ * (fy * DELTAY, fx * DELTAX), and the buffer pixel is that minus LAYEROFFSET.
+ * That is how libg2d mirrors and rotates: 180 = (-1, -1) with offset
+ * (-(w-1), -(h-1)), flip-h = (-1, +1), flip-v = (+1, -1) on FetchDecode9; 90
+ * and 270 degrees run on FetchRot9 in 16-line strips with SWAPDIRECTION and
+ * (-1, +1) resp. (+1, -1). A zero delta (the register's reset value here)
+ * counts as +1.
+ */
+#define BLIT_FU_FRAMERESAMPLING  0x5c
+#define BLIT_RS_DELTA(v, sh)     (sextract32((v), (sh), 6) ?: 4)
+#define BLIT_RS_SWAP             (1u << 24)
+
+/*
+ * Fetch frame line @fy (@fw RGBA8888 pixels) from a blit fetch unit, applying
+ * its FRAMERESAMPLING / LAYEROFFSET mirror and rotation and its LAYERPROPERTY
+ * alpha controls. Pixels that land outside the source buffer take the
+ * unit's constant colour.
+ */
+static void imx95_blit_fetch_line(IMX95DPUState *s, hwaddr fu, uint32_t fy,
+                                  uint8_t *row, uint32_t fw)
+{
+    uint64_t base = dpu_r(s, fu + BLIT_FU_BASEADDRESS0) |
+                    ((uint64_t)dpu_r(s, fu + BLIT_FU_BASEADDRESSMSB0) << 32);
+    uint32_t stride = BLIT_ATTR_STRIDE(dpu_r(s, fu + BLIT_FU_SRCBUFATTR0));
+    uint32_t dim = dpu_r(s, fu + BLIT_FU_SRCBUFDIM0);
+    uint32_t lo = dpu_r(s, fu + BLIT_FU_LAYEROFFSET0);
+    uint32_t rs = dpu_r(s, fu + BLIT_FU_FRAMERESAMPLING);
+    uint32_t color = dpu_r(s, fu + BLIT_FU_CONSTANTCOLOR0);
+    int32_t dx = BLIT_RS_DELTA(rs, 12), dy = BLIT_RS_DELTA(rs, 18);
+    int32_t lox = sextract32(lo, 0, 15), loy = sextract32(lo, 16, 15);
+    int32_t bw = BLIT_DIM_W(dim), bh = BLIT_DIM_H(dim);
+    uint8_t cpix[4] = { color >> 24, color >> 16, color >> 8, color };
+
+    if (dx == 4 && dy == 4 && !(rs & BLIT_RS_SWAP) && lo == 0) {
+        cpu_physical_memory_read(base + (uint64_t)fy * stride, row,
+                                 (size_t)fw * 4);
+    } else {
+        for (uint32_t fx = 0; fx < fw; fx++) {
+            int32_t sx, sy;
+
+            if (rs & BLIT_RS_SWAP) {
+                sx = (int32_t)fy * dy / 4;
+                sy = (int32_t)fx * dx / 4;
+            } else {
+                sx = (int32_t)fx * dx / 4;
+                sy = (int32_t)fy * dy / 4;
+            }
+            sx -= lox;
+            sy -= loy;
+            if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) {
+                memcpy(row + fx * 4, cpix, 4);
+            } else {
+                cpu_physical_memory_read(base + (uint64_t)sy * stride + sx * 4,
+                                         row + fx * 4, 4);
+            }
+        }
+    }
+    dma_account("dpu", "blit", false, (size_t)fw * 4);
+    blit_layer_alpha(row, fw, dpu_r(s, fu + BLIT_FU_LAYERPROPERTY0), color);
+}
+
+/*
+ * FetchRot9 path (Store9 fed by FetchRot9): one rotated strip per trigger.
+ * FetchRot9's frame (FRAMEDIMENSIONS) is fetched line by line through its
+ * resampling and written to the Store9 base. 32bpp only.
  */
 static void imx95_blit_rotate(IMX95DPUState *s)
 {
-    uint32_t sattr = dpu_r(s, BLIT_FR9_SRCBUFATTR0);
-    uint32_t cdim  = dpu_r(s, BLIT_FR9_CLIPWINDOWDIM);
-    uint64_t sbase = dpu_r(s, BLIT_FR9_BASEADDRESS0) |
-                     ((uint64_t)dpu_r(s, BLIT_FR9_BASEADDRESSMSB0) << 32);
-    uint32_t sstride = BLIT_ATTR_STRIDE(sattr);
+    uint32_t fdim = dpu_r(s, BLIT_FU_FR9 + BLIT_FU_FRAMEDIM);
     uint32_t dattr = dpu_r(s, BLIT_STORE9_DSTBUFATTR0);
     uint64_t dbase = dpu_r(s, BLIT_STORE9_BASEADDRESS0) |
                      ((uint64_t)dpu_r(s, BLIT_STORE9_BASEADDRESSMSB0) << 32);
     uint32_t dstride = BLIT_ATTR_STRIDE(dattr);
-    uint32_t cw = BLIT_DIM_W(cdim), ch = BLIT_DIM_H(cdim);
-    g_autofree uint8_t *band = NULL;
-    g_autofree uint8_t *drow = NULL;
+    uint32_t fw = BLIT_DIM_W(fdim), fh = BLIT_DIM_H(fdim);
+    g_autofree uint8_t *row = NULL;
 
-    if (sbase == 0 || dbase == 0 || cw == 0 || ch == 0 ||
-        BLIT_FETCH_BPP(sattr) != 32) {
+    if (dpu_r(s, BLIT_FR9_BASEADDRESS0) == 0 || dbase == 0 ||
+        BLIT_FETCH_BPP(dpu_r(s, BLIT_FR9_SRCBUFATTR0)) != 32) {
         return;
     }
-    band = g_malloc((size_t)cw * ch * 4);
-    drow = g_malloc((size_t)ch * 4);
-    for (uint32_t i = 0; i < ch; i++) {
-        cpu_physical_memory_read(sbase + (uint64_t)i * sstride,
-                                 band + (size_t)i * cw * 4, (size_t)cw * 4);
-        dma_account("dpu", "blit", false, (size_t)cw * 4);
-    }
-    /* output row j (0..cw-1) is the transpose of source column j */
-    for (uint32_t j = 0; j < cw; j++) {
-        for (uint32_t i = 0; i < ch; i++) {
-            memcpy(drow + (size_t)(ch - 1 - i) * 4,
-                   band + ((size_t)i * cw + j) * 4, 4);
-        }
-        cpu_physical_memory_write(dbase + (uint64_t)j * dstride, drow,
-                                  (size_t)ch * 4);
-        dma_account("dpu", "blit", true, (size_t)ch * 4);
+    row = g_malloc((size_t)fw * 4);
+    for (uint32_t y = 0; y < fh; y++) {
+        imx95_blit_fetch_line(s, BLIT_FU_FR9, y, row, fw);
+        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, row,
+                                  (size_t)fw * 4);
+        dma_account("dpu", "blit", true, (size_t)fw * 4);
     }
     if (s->trace) {
-        qemu_log("imx95-dpu: blit ROTATE band %ux%u src=0x%" PRIx64
-                 " dst=0x%" PRIx64 "\n", cw, ch, sbase, dbase);
+        qemu_log("imx95-dpu: blit ROTATE strip %ux%u resampling=0x%08x "
+                 "dst=0x%" PRIx64 "\n", fw, fh,
+                 dpu_r(s, BLIT_FU_FR9 + BLIT_FU_FRAMERESAMPLING), dbase);
     }
 }
 
@@ -1126,7 +1357,6 @@ static void imx95_blit_nv12_to_rgba(uint64_t ybase,
 static bool imx95_blit_convert(IMX95DPUState *s)
 {
     uint32_t sattr = dpu_r(s, BLIT_FD9_SRCBUFATTR0);
-    uint32_t ddim  = dpu_r(s, BLIT_STORE9_DSTBUFDIM);
     uint32_t dattr = dpu_r(s, BLIT_STORE9_DSTBUFATTR0);
     uint64_t sbase = dpu_r(s, BLIT_FD9_BASEADDRESS0) |
                      ((uint64_t)dpu_r(s, BLIT_FD9_BASEADDRESSMSB0) << 32);
@@ -1136,8 +1366,9 @@ static bool imx95_blit_convert(IMX95DPUState *s)
     uint32_t dstride = BLIT_ATTR_STRIDE(dattr);
     uint32_t sbpp = BLIT_FETCH_BPP(sattr);
     uint32_t dbpp = BLIT_STORE_BPP(dattr) ? BLIT_STORE_BPP(dattr) : 32;
-    uint32_t w = BLIT_DIM_W(ddim), h = BLIT_DIM_H(ddim);
+    uint32_t w, h;
 
+    imx95_blit_frame_size(s, &w, &h);
     if (sbase == 0 || dbase == 0 || w < 2 || h == 0) {
         return false;
     }
@@ -1178,27 +1409,29 @@ static void imx95_blit_run(IMX95DPUState *s)
 {
     uint32_t store_src = dpu_r(s, BLIT_STORE9_SRCSEL) & 0x3f;
     uint32_t dattr = dpu_r(s, BLIT_STORE9_DSTBUFATTR0);
-    uint32_t ddim  = dpu_r(s, BLIT_STORE9_DSTBUFDIM);
     uint64_t dbase = dpu_r(s, BLIT_STORE9_BASEADDRESS0) |
                      ((uint64_t)dpu_r(s, BLIT_STORE9_BASEADDRESSMSB0) << 32);
     uint32_t dstride = BLIT_ATTR_STRIDE(dattr);
     uint32_t dbpp = BLIT_STORE_BPP(dattr) ? BLIT_STORE_BPP(dattr) : 32;
     uint32_t dbytes = dbpp / 8;
-    uint32_t w = BLIT_DIM_W(ddim);
-    uint32_t h = BLIT_DIM_H(ddim);
+    uint32_t w, h;
 
     uint32_t sattr = dpu_r(s, BLIT_FD9_SRCBUFATTR0);
-    uint32_t sdim  = dpu_r(s, BLIT_FD9_SRCBUFDIM0);
     uint32_t sprop = dpu_r(s, BLIT_FD9_LAYERPROPERTY0);
     uint64_t sbase = dpu_r(s, BLIT_FD9_BASEADDRESS0) |
                      ((uint64_t)dpu_r(s, BLIT_FD9_BASEADDRESSMSB0) << 32);
     uint32_t sstride = BLIT_ATTR_STRIDE(sattr);
     bool copy = (sprop & BLIT_SRCBUF_ENABLE) && sbase != 0;
-    /* BlitBlend9 in the pipeline (its pixengcfg clock on) => alpha blend. */
+    /* BlitBlend9 clocked into the pipeline and not neutral => blend. */
     bool blend = copy && dbpp == 32 &&
-        BLIT_BLEND9_CLKEN(dpu_r(s, BLIT_PIXENGCFG_BLEND9_DYN)) != 0;
+        BLIT_BLEND9_CLKEN(dpu_r(s, BLIT_PIXENGCFG_BLEND9_DYN)) != 0 &&
+        (dpu_r(s, BLIT_BLEND9_CONTROL) & BLIT_BLEND9_MODE_BLEND);
 
-    if (dbase == 0 || w == 0 || h == 0 || dbytes == 0 || dbytes > 4) {
+    imx95_blit_frame_size(s, &w, &h);
+
+    /* 64bpp is only a fill target (see the fill path below). */
+    if (dbase == 0 || w == 0 || h == 0 || dbytes == 0 || dbytes > 8 ||
+        (dbytes > 4 && copy)) {
         if (s->trace) {
             qemu_log("imx95-dpu: blit skipped (dbase=0x%" PRIx64 " %ux%u "
                      "dbpp=%u)\n", dbase, w, h, dbpp);
@@ -1230,11 +1463,29 @@ static void imx95_blit_run(IMX95DPUState *s)
     }
 
     if (copy) {
-        uint32_t sw = BLIT_DIM_W(sdim), sh = BLIT_DIM_H(sdim);
-        bool scale = sw != w || sh != h;
+        /*
+         * The frame is the source rectangle; a scaler in scaling mode resizes
+         * it to its OUTPUT_SIZE on the way to Store9.
+         */
+        uint32_t sw = w, sh = h;
+        uint32_t hctl = dpu_r(s, BLIT_HSCALER9_CONTROL);
+        uint32_t vctl = dpu_r(s, BLIT_VSCALER9_CONTROL);
         bool scaler_on =
-            BLIT_SCALER_CLKEN(dpu_r(s, BLIT_HSCALER9_DYN)) != 0 ||
-            BLIT_SCALER_CLKEN(dpu_r(s, BLIT_VSCALER9_DYN)) != 0;
+            (BLIT_SCALER_CLKEN(dpu_r(s, BLIT_HSCALER9_DYN)) != 0 &&
+             BLIT_SCALER_ACTIVE(hctl)) ||
+            (BLIT_SCALER_CLKEN(dpu_r(s, BLIT_VSCALER9_DYN)) != 0 &&
+             BLIT_SCALER_ACTIVE(vctl));
+        bool scale;
+
+        if (scaler_on) {
+            if (BLIT_SCALER_ACTIVE(hctl)) {
+                w = SC_OUTPUT_SIZE(hctl);
+            }
+            if (BLIT_SCALER_ACTIVE(vctl)) {
+                h = SC_OUTPUT_SIZE(vctl);
+            }
+        }
+        scale = sw != w || sh != h;
 
         if (BLIT_FETCH_BPP(sattr) != dbpp) {
             if (s->trace) {
@@ -1281,55 +1532,69 @@ static void imx95_blit_run(IMX95DPUState *s)
         }
         if (blend) {
             /*
-             * Porter-Duff blend of the source over the destination's current
-             * contents (RGBA8888, byte order R,G,B,A). CLEAR (both factors
-             * ZERO) -> 0; SRC (ONE/ZERO) is a copy; SRC_OVER blends by alpha.
+             * Blend of the source with the destination's current contents
+             * (RGBA8888, byte order R,G,B,A), per channel: CLEAR (both
+             * factors ZERO) -> 0; SRC (ONE/ZERO) is a copy; DST (ZERO/ONE)
+             * keeps the destination; SRC_OVER blends by source alpha.
              */
-            uint32_t cf = dpu_r(s, BLIT_BLEND9_COLORFUNC);
-            uint32_t af = dpu_r(s, BLIT_BLEND9_ALPHAFUNC);
-            uint32_t csf = BLIT_BLEND_SRC_FUNC(cf);
-            uint32_t cdf = BLIT_BLEND_DST_FUNC(cf);
-            uint32_t asf = BLIT_BLEND_SRC_FUNC(af);
-            uint32_t adf = BLIT_BLEND_DST_FUNC(af);
+            uint32_t func[4], mode[4];
+            uint32_t m1 = dpu_r(s, BLIT_BLEND9_BLENDMODE1);
+            uint32_t m2 = dpu_r(s, BLIT_BLEND9_BLENDMODE2);
+            uint32_t ccv = dpu_r(s, BLIT_BLEND9_CONSTCOLOR);
+            uint8_t cc[4] = { ccv >> 24, ccv >> 16, ccv >> 8, ccv };
             g_autofree uint8_t *srow = g_malloc(w * 4);
             g_autofree uint8_t *drow = g_malloc(w * 4);
 
+            for (int c = 0; c < 4; c++) {
+                func[c] = dpu_r(s, BLIT_BLEND9_REDFUNC + 4 * c);
+            }
+            mode[0] = m1 & 0xffff;
+            mode[1] = m1 >> 16;
+            mode[2] = m2 & 0xffff;
+            mode[3] = m2 >> 16;
+
             for (uint32_t y = 0; y < h; y++) {
-                cpu_physical_memory_read(sbase + (uint64_t)y * sstride, srow,
-                                         w * 4);
-                dma_account("dpu", "blit", false, w * 4);
+                /*
+                 * Source via FetchDecode9. The destination is read where
+                 * Store9 writes (libg2d points FetchRot9 at the same pixels)
+                 * with FetchRot9's alpha controls.
+                 */
+                imx95_blit_fetch_line(s, BLIT_FU_FD9, y, srow, w);
                 cpu_physical_memory_read(dbase + (uint64_t)y * dstride, drow,
                                          w * 4);
                 dma_account("dpu", "blit", false, w * 4);
+                blit_layer_alpha(drow, w, dpu_r(s, BLIT_FR9_LAYERPROPERTY0),
+                                 dpu_r(s, BLIT_FR9_CONSTANTCOLOR0));
                 for (uint32_t x = 0; x < w; x++) {
                     uint8_t *sp = srow + x * 4, *dp = drow + x * 4;
-                    uint8_t sa = sp[3], da = dp[3];
-                    uint32_t v;
-                    for (int c = 0; c < 3; c++) {
-                        v = (sp[c] * blit_blend_factor(csf, sa, da) +
-                             dp[c] * blit_blend_factor(cdf, sa, da)) / 255;
-                        dp[c] = v > 255 ? 255 : v;
+                    uint8_t out[4];
+                    for (int c = 0; c < 4; c++) {
+                        out[c] = blit_blend_channel(func[c], mode[c], c,
+                                                    sp, dp, cc);
                     }
-                    v = (sa * blit_blend_factor(asf, sa, da) +
-                         da * blit_blend_factor(adf, sa, da)) / 255;
-                    dp[3] = v > 255 ? 255 : v;
+                    memcpy(dp, out, 4);
                 }
                 cpu_physical_memory_write(dbase + (uint64_t)y * dstride, drow,
                                           w * 4);
                 dma_account("dpu", "blit", true, w * 4);
             }
             if (s->trace) {
-                qemu_log("imx95-dpu: blit BLEND %ux%u csf=%u cdf=%u asf=%u "
-                         "adf=%u dst=0x%" PRIx64 "\n", w, h, csf, cdf, asf, adf,
-                         dbase);
+                qemu_log("imx95-dpu: blit BLEND %ux%u rgb=0x%08x a=0x%08x "
+                         "mode=0x%04x/0x%04x dst=0x%" PRIx64 "\n", w, h,
+                         func[0], func[3], mode[0], mode[3], dbase);
             }
             return;
         }
         g_autofree uint8_t *row = g_malloc(w * dbytes);
         for (uint32_t y = 0; y < h; y++) {
-            cpu_physical_memory_read(sbase + (uint64_t)y * sstride, row,
-                                     w * dbytes);
-            dma_account("dpu", "blit", false, w * dbytes);
+            if (dbytes == 4) {
+                /* RGBA8888: honour mirroring and the alpha controls */
+                imx95_blit_fetch_line(s, BLIT_FU_FD9, y, row, w);
+            } else {
+                cpu_physical_memory_read(sbase + (uint64_t)y * sstride, row,
+                                         w * dbytes);
+                dma_account("dpu", "blit", false, w * dbytes);
+            }
             cpu_physical_memory_write(dbase + (uint64_t)y * dstride, row,
                                       w * dbytes);
             dma_account("dpu", "blit", true, w * dbytes);
@@ -1339,10 +1604,21 @@ static void imx95_blit_run(IMX95DPUState *s)
                      " dst=0x%" PRIx64 "\n", w, h, dbpp, sbase, dbase);
         }
     } else {
+        /*
+         * CONSTANTCOLOR0 is R[31:24] G[23:16] B[15:8] A[7:0]; Store9 writes
+         * RGBA8888 as bytes R,G,B,A (g2d_clear's 0xffeeddcc arrives as
+         * 0xccddeeff). libg2d clears an RGBA8888 buffer as half as many 64bpp
+         * pixels, each holding two copies of the colour. Other destination
+         * formats keep the register's little-endian low bytes.
+         */
         uint32_t color = dpu_r(s, BLIT_FD9_CONSTANTCOLOR0);
-        uint8_t pix[4] = { color & 0xff, (color >> 8) & 0xff,
-                           (color >> 16) & 0xff, (color >> 24) & 0xff };
+        uint8_t pix[8] = { color >> 24, color >> 16, color >> 8, color,
+                           color >> 24, color >> 16, color >> 8, color };
         g_autofree uint8_t *row = g_malloc(w * dbytes);
+
+        if (dbytes < 4) {
+            stl_le_p(pix, color);
+        }
         for (uint32_t x = 0; x < w; x++) {
             memcpy(row + x * dbytes, pix, dbytes);
         }
@@ -1394,7 +1670,7 @@ static void imx95_blit_reg_write(IMX95DPUState *s, hwaddr off, uint32_t val)
     }
 
     s->regs[off >> 2] = val;
-    if (off == BLIT_STORE9_TRIGGER) {
+    if (off == BLIT_STORE9_TRIGGER && (val & BLIT_STORE9_SYNC_TRIGGER)) {
         imx95_blit_run(s);
     }
 }
