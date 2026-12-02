@@ -451,6 +451,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_FR9_BASEADDRESSMSB0  0x80024
 #define BLIT_FR9_SRCBUFATTR0      0x80030   /* [15:0] stride-1; [21:16] bpp */
 #define BLIT_FR9_LAYERPROPERTY0   0x80050
+#define BLIT_FR9_WARPCONTROL      0x80060
+#define BLIT_FR9_ARBSTARTX        0x8007c
+#define BLIT_FR9_ARBSTARTY        0x80080
+#define BLIT_FR9_ARBDELTA         0x80084
+#define BLIT_FR9_CONTROL          0x80090
 
 /* Store9 — blit destination (sub-block 0xe0000) + the trigger */
 #define BLIT_STORE9_BASEADDRESS0    0xe0020
@@ -1475,6 +1480,8 @@ static void imx95_blit_frame_size(IMX95DPUState *s, uint32_t *w, uint32_t *h)
 #define BLIT_FU_CCBITS0          0x38   /* COLORCOMPONENTBITS0 */
 #define BLIT_FU_CCSHIFT0         0x3c   /* COLORCOMPONENTSHIFT0 */
 #define BLIT_FU_LAYEROFFSET0     0x40   /* X [14:0], Y [30:16], signed */
+#define BLIT_FU_CLIPOFFSET0      0x44   /* CLIPWINDOWOFFSET0, as LAYEROFFSET */
+#define BLIT_FU_CLIPDIM0         0x48   /* CLIPWINDOWDIMENSIONS0 */
 #define BLIT_FU_CONSTANTCOLOR0   0x4c
 #define BLIT_FU_LAYERPROPERTY0   0x50
 #define BLIT_FU_FRAMEDIM         0x58
@@ -1772,6 +1779,277 @@ static void imx95_blit_rotate(IMX95DPUState *s, uint32_t dbpp)
         qemu_log("imx95-dpu: blit ROTATE strip %ux%u resampling=0x%08x "
                  "dst=0x%" PRIx64 "\n", fw, fh,
                  dpu_r(s, BLIT_FU_FR9 + BLIT_FU_FRAMERESAMPLING), dbase);
+    }
+}
+
+/*
+ * Warping (libg2d G2D_WARPING + g2d_set_warp_coordinates). FetchRot9 runs in
+ * arbitrary-warp raster mode (CONTROL RASTERMODE [2:0] = 2, INPUTSELECT [4:3]
+ * = 3) and takes one sample point per output pixel from a coordinate layer
+ * that FetchEco9 reads (RAWPIXEL, same frame size as FetchRot9; its
+ * LAYEROFFSET0 shifts the coordinate layer under the frame, as libg2d does for
+ * each strip of a wide frame). The source is bilinearly interpolated at the
+ * sample point. The layout of the coordinate layer is WARPCONTROL: bits per
+ * coordinate pixel [5:0] (8, 16 or 32), WARPCOORDINATEMODE [9:8] and
+ * WARPSYMMETRICOFFSET [12]. The names and field meanings are those of the
+ * FetchWarp9 unit in the i.MX 8QM reference manual; every number below was
+ * fitted to the output of i.MX 95 silicon (libg2d warp sample, PNT 32 bpp and
+ * DDPNT 8 bpp), not taken from documentation.
+ *
+ * A coordinate pixel holds x and y, x in the upper half, as two's complement
+ * values with four fraction bits: 12.4 (32 bpp), 4.4 (16 bpp), 0.4 (8 bpp).
+ * Sample points are kept with five fraction bits internally (1/32 pixel):
+ *   PNT   (0): the sample point itself.
+ *   DPNT  (1): the vector from the previous sample point in the row (from the
+ *              point above for the first pixel of a row); the start is
+ *              ARBSTARTX/Y (16.5, 21 bits) before the first pixel.
+ *   DDPNT (2): the change of that vector, starting from ARBDELTA (3.5 each:
+ *              XX [7:0], XY [15:8] the vector to the right, YX [23:16], YY
+ *              [31:24] the vector down). The vector of column 0 accumulates
+ *              down the column, that of column 1 down its column and, for
+ *              column 2 onwards, along the row from column 1.
+ * With WARPSYMMETRICOFFSET each coordinate value gets +1/32 first.
+ *
+ * The sample point is rounded to 1/16 pixel, (p + 1) >> 1 in 1/16 units; pixel
+ * (i, j) has its centre at (i + 1/2, j + 1/2), so the four neighbours are
+ * those around q - 8 with weights (16 - f) and f. The RGB result of the sum
+ * is taken on the 10-bit pixel values and rounded, (sum + 128) >> 8; the alpha
+ * channel is interpolated on its 8 bits with the same rounding. Neighbours
+ * outside the source buffer or its clip window read as transparent black
+ * (all zero), so edge pixels fade out. Every other FetchRot9 option (FIR
+ * filters, nearest mode) is not modelled.
+ */
+#define BLIT_FR9_RASTER_WARP(c)  (((c) & 7) == 2 && (((c) >> 3) & 3) == 3)
+#define BLIT_WARP_MODE(c)        (((c) >> 8) & 3)
+#define BLIT_WARP_SYMOFS         (1u << 12)
+#define BLIT_WARP_MAX_SRC        (128u << 20)  /* source copy cap, bytes */
+
+typedef struct BlitWarpSrc {
+    const uint8_t *buf;
+    const BlitFmt *f;
+    uint32_t stride;
+    int32_t w, h;       /* buffer size */
+    int32_t lx, ly;     /* layer offset */
+    int32_t cx0, cy0, cx1, cy1;     /* clip window, layer coordinates */
+} BlitWarpSrc;
+
+/* One source pixel, transparent black outside the buffer. */
+static void blit_warp_px(const BlitWarpSrc *src, int32_t x, int32_t y,
+                         BlitPix *o)
+{
+    uint32_t n = src->f->bpp / 8;
+
+    if (x < src->cx0 || y < src->cy0 || x >= src->cx1 || y >= src->cy1) {
+        *o = (BlitPix){ };
+        return;
+    }
+    x -= src->lx;
+    y -= src->ly;
+    if (x < 0 || y < 0 || x >= src->w || y >= src->h) {
+        *o = (BlitPix){ };
+        return;
+    }
+    blit_unpack_px(src->f, blit_ld_px(src->buf + (size_t)y * src->stride +
+                                      (size_t)x * n, n), o);
+}
+
+/* Bilinear sample at (@qx, @qy), 1/16 pixel, pixel centres at +8. */
+static void blit_warp_sample(const BlitWarpSrc *src, int32_t qx, int32_t qy,
+                             BlitPix *o)
+{
+    int32_t x = qx - 8, y = qy - 8;
+    int32_t x0 = x >> 4, y0 = y >> 4;
+    uint32_t fx = x & 15, fy = y & 15;
+    uint32_t wt[4] = { (16 - fx) * (16 - fy), fx * (16 - fy),
+                       (16 - fx) * fy, fx * fy };
+    uint32_t acc[4] = { };
+    BlitPix p[4];
+
+    blit_warp_px(src, x0, y0, &p[0]);
+    blit_warp_px(src, x0 + 1, y0, &p[1]);
+    blit_warp_px(src, x0, y0 + 1, &p[2]);
+    blit_warp_px(src, x0 + 1, y0 + 1, &p[3]);
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 3; c++) {
+            acc[c] += p[i].c[c] * wt[i];
+        }
+        acc[3] += p[i].a * wt[i];
+    }
+    for (int c = 0; c < 3; c++) {
+        o->c[c] = (acc[c] + 128) >> 8;
+    }
+    o->a = (acc[3] + 128) >> 8;
+    o->c[3] = o->a << 2;
+    o->f = blit_factor8(o->a);
+}
+
+/* A coordinate value (x or y, 1/16 pixel) as 1/32 pixel, see above. */
+static int32_t blit_warp_coord(uint32_t bpp, uint32_t raw, bool y, bool sym)
+{
+    int32_t v;
+
+    switch (bpp) {
+    case 32:
+        v = sextract32(raw, y ? 0 : 16, 16);
+        break;
+    case 16:
+        v = sextract32(raw, y ? 0 : 8, 8);
+        break;
+    default:
+        v = sextract32(raw, y ? 0 : 4, 4);
+        break;
+    }
+    return v * 2 + sym;
+}
+
+static void imx95_blit_warp(IMX95DPUState *s, uint32_t dbpp)
+{
+    uint32_t fdim = dpu_r(s, BLIT_FU_FR9 + BLIT_FU_FRAMEDIM);
+    uint32_t dattr = dpu_r(s, BLIT_STORE9_DSTBUFATTR0);
+    uint64_t dbase = dpu_r(s, BLIT_STORE9_BASEADDRESS0) |
+                     ((uint64_t)dpu_r(s, BLIT_STORE9_BASEADDRESSMSB0) << 32);
+    uint32_t dstride = BLIT_ATTR_STRIDE(dattr);
+    uint32_t fw = BLIT_DIM_W(fdim), fh = BLIT_DIM_H(fdim);
+    uint32_t wc = dpu_r(s, BLIT_FR9_WARPCONTROL);
+    uint32_t wbpp = wc & 0x3f, mode = BLIT_WARP_MODE(wc);
+    bool sym = wc & BLIT_WARP_SYMOFS;
+    uint32_t cn = wbpp / 8;
+    uint32_t cattr = dpu_r(s, BLIT_FU_FE9 + BLIT_FU_SRCBUFATTR0);
+    uint32_t cdim = dpu_r(s, BLIT_FU_FE9 + BLIT_FU_SRCBUFDIM0);
+    uint32_t clo = dpu_r(s, BLIT_FU_FE9 + BLIT_FU_LAYEROFFSET0);
+    uint64_t cbase = dpu_r(s, BLIT_FU_FE9 + BLIT_FU_BASEADDRESS0) |
+                     ((uint64_t)dpu_r(s, BLIT_FU_FE9 + BLIT_FU_BASEADDRESSMSB0)
+                      << 32);
+    uint32_t cstride = BLIT_ATTR_STRIDE(cattr);
+    int32_t cw = MIN(BLIT_DIM_W(cdim), cn ? cstride / cn : 0);
+    int32_t ch = BLIT_DIM_H(cdim);
+    uint64_t sbase = dpu_r(s, BLIT_FR9_BASEADDRESS0) |
+                     ((uint64_t)dpu_r(s, BLIT_FR9_BASEADDRESSMSB0) << 32);
+    uint32_t sdim = dpu_r(s, BLIT_FU_FR9 + BLIT_FU_SRCBUFDIM0);
+    uint32_t slo = dpu_r(s, BLIT_FU_FR9 + BLIT_FU_LAYEROFFSET0);
+    uint32_t sprop = dpu_r(s, BLIT_FR9_LAYERPROPERTY0);
+    uint32_t sstride = BLIT_ATTR_STRIDE(dpu_r(s, BLIT_FR9_SRCBUFATTR0));
+    BlitWarpSrc src;
+    BlitFmt sf, df;
+    g_autofree uint8_t *sbuf = NULL;
+    g_autofree uint8_t *craw = NULL;
+    g_autofree uint8_t *raw = NULL;
+    g_autofree BlitPix *px = NULL;
+    g_autofree int32_t *pos = NULL;
+    uint64_t ssize;
+    int32_t st[2] = { sextract32(dpu_r(s, BLIT_FR9_ARBSTARTX), 0, 21),
+                      sextract32(dpu_r(s, BLIT_FR9_ARBSTARTY), 0, 21) };
+    uint32_t dlt = dpu_r(s, BLIT_FR9_ARBDELTA);
+    /* per axis, kept from row to row: vector of column 0 and 1, row start */
+    int32_t v0[2], v1[2], p0[2];
+
+    src.w = BLIT_DIM_W(sdim);
+    src.h = BLIT_DIM_H(sdim);
+    src.lx = sextract32(slo, 0, 15);
+    src.ly = sextract32(slo, 16, 15);
+    src.stride = sstride;
+    /*
+     * libg2d crops by pointing the buffer at the crop origin and clipping:
+     * only the clip window of the layer, a source rectangle, is sampled.
+     */
+    src.cx0 = sextract32(dpu_r(s, BLIT_FU_FR9 + BLIT_FU_CLIPOFFSET0), 0, 15);
+    src.cy0 = sextract32(dpu_r(s, BLIT_FU_FR9 + BLIT_FU_CLIPOFFSET0), 16, 15);
+    src.cx1 = src.cx0 +
+        BLIT_DIM_W(dpu_r(s, BLIT_FU_FR9 + BLIT_FU_CLIPDIM0));
+    src.cy1 = src.cy0 +
+        BLIT_DIM_H(dpu_r(s, BLIT_FU_FR9 + BLIT_FU_CLIPDIM0));
+
+    if (sbase == 0 || dbase == 0 || cbase == 0 ||
+        !imx95_blit_fu_format(s, BLIT_FU_FR9, &sf, false) ||
+        !imx95_blit_store_format(s, dbpp, &df) ||
+        (sprop & BLIT_LP_YUVCONV) ||
+        ((dpu_r(s, BLIT_STORE9_CONTROL) >> 16) & 3) ||
+        mode == 3 || (wbpp != 8 && wbpp != 16 && wbpp != 32)) {
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit warp (coordinate mode %u, "
+                      "%u bpp, %ux%u) not modelled\n", mode, wbpp, fw, fh);
+        return;
+    }
+    ssize = (uint64_t)sstride * (src.h - 1) + (uint64_t)src.w * (sf.bpp / 8);
+    if (ssize > BLIT_WARP_MAX_SRC) {
+        qemu_log_mask(LOG_GUEST_ERROR, "imx95-dpu: blit warp source of %"
+                      PRIu64 " bytes too large\n", ssize);
+        return;
+    }
+    src.f = &sf;
+    sbuf = g_malloc(ssize);
+    cpu_physical_memory_read(sbase, sbuf, ssize);
+    dma_account("dpu", "blit", false, ssize);
+    src.buf = sbuf;
+
+    craw = g_malloc0((size_t)MAX(cw, 1) * cn);
+    raw = g_malloc((size_t)fw * 4);
+    px = g_new(BlitPix, fw);
+    pos = g_new(int32_t, 2 * (size_t)fw);
+    for (int k = 0; k < 2; k++) {
+        /* ARBDELTA: dx = (XX, XY), dy = (YX, YY), signed 3.5 */
+        v1[k] = (int8_t)(dlt >> (8 * k));
+        v0[k] = (int8_t)(dlt >> (16 + 8 * k));
+        p0[k] = st[k];
+    }
+    for (uint32_t y = 0; y < fh; y++) {
+        int32_t cy = (int32_t)y - sextract32(clo, 16, 15);
+        int32_t cx0 = -sextract32(clo, 0, 15);
+
+        if (cy >= 0 && cy < ch && cw > 0) {
+            cpu_physical_memory_read(cbase + (uint64_t)cy * cstride, craw,
+                                     (size_t)cw * cn);
+            dma_account("dpu", "blit", false, (size_t)cw * cn);
+        } else {
+            memset(craw, 0, (size_t)MAX(cw, 1) * cn);
+        }
+        for (int k = 0; k < 2; k++) {
+            int32_t v = 0, p = 0;
+
+            for (uint32_t x = 0; x < fw; x++) {
+                int32_t cx = (int32_t)x + cx0;
+                int32_t c = 0;
+
+                if (cx >= 0 && cx < cw) {
+                    c = blit_warp_coord(wbpp, blit_ld_px(craw + cx * cn, cn),
+                                        k, sym);
+                }
+                if (mode == 0) {
+                    p = c;
+                } else if (mode == 1) {
+                    if (x == 0) {
+                        p0[k] += c;
+                        p = p0[k];
+                    } else {
+                        p += c;
+                    }
+                } else if (x == 0) {
+                    v0[k] += c;
+                    p0[k] += v0[k];
+                    p = p0[k];
+                } else if (x == 1) {
+                    v1[k] += c;
+                    v = v1[k];
+                    p += v;
+                } else {
+                    v += c;
+                    p += v;
+                }
+                pos[2 * (size_t)x + k] = p;
+            }
+        }
+        for (uint32_t x = 0; x < fw; x++) {
+            blit_warp_sample(&src, (pos[2 * (size_t)x] + 1) >> 1,
+                             (pos[2 * (size_t)x + 1] + 1) >> 1, px + x);
+        }
+        blit_layer_px(px, fw, sprop, dpu_r(s, BLIT_FR9_CONSTANTCOLOR0));
+        blit_pack_row(&df, px, raw, fw);
+        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, raw,
+                                  (size_t)fw * (df.bpp / 8));
+        dma_account("dpu", "blit", true, (size_t)fw * (df.bpp / 8));
+    }
+    if (s->trace) {
+        qemu_log("imx95-dpu: blit WARP strip %ux%u mode=%u bpp=%u dst=0x%"
+                 PRIx64 "\n", fw, fh, mode, wbpp, dbase);
     }
 }
 
@@ -2255,7 +2533,11 @@ static void imx95_blit_run(IMX95DPUState *s)
      */
     if (store_src == BLIT_STORE9_SRC_FETCHROT9 &&
         (dpu_r(s, BLIT_FR9_LAYERPROPERTY0) & BLIT_SRCBUF_ENABLE)) {
-        imx95_blit_rotate(s, dbpp);
+        if (BLIT_FR9_RASTER_WARP(dpu_r(s, BLIT_FR9_CONTROL))) {
+            imx95_blit_warp(s, dbpp);
+        } else {
+            imx95_blit_rotate(s, dbpp);
+        }
         return;
     }
     if (copy) {

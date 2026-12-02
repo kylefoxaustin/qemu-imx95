@@ -85,6 +85,7 @@
 #define FE9_SRCBUFDIM0    0xa0024
 #define FE9_CCBITS0       0xa0028
 #define FE9_CCSHIFT0      0xa002c
+#define FE9_LAYEROFFSET0  0xa0030
 #define FE9_FRAMEDIM      0xa0048
 #define FE9_RESAMPLING    0xa004c
 
@@ -100,6 +101,15 @@
 #define FR9_LAYERPROP0    0x80050
 #define FR9_FRAMEDIM      0x80058
 #define FR9_RESAMPLING    0x8005c
+#define FR9_CCBITS0       0x80038
+#define FR9_CCSHIFT0      0x8003c
+#define FR9_CLIPOFFSET0   0x80044
+#define FR9_CLIPDIM0      0x80048
+#define FR9_WARPCONTROL   0x80060
+#define FR9_ARBSTARTX     0x8007c
+#define FR9_ARBSTARTY     0x80080
+#define FR9_ARBDELTA      0x80084
+#define FR9_CONTROL       0x80090
 
 /* LAYERPROPERTY alpha controls. */
 #define LP_ALPHASRC       (1u << 8)
@@ -1211,6 +1221,177 @@ static void test_blit_rotate(void)
     qtest_quit(qts);
 }
 
+/*
+ * Warping: FetchRot9 in arbitrary-warp raster mode samples the source at the
+ * points a coordinate layer on FetchEco9 gives (libg2d G2D_WARPING). The
+ * source is g2d_ref's 64x48 RGBA image, the coordinate layers are those of
+ * g2d_ref's warp cases and the register programming is what libg2d submitted
+ * on the board. The expected result is the SHA-256 of the destination surface
+ * as libg2d wrote it on an i.MX 95 board (tests/blit/g2d-ref-expected.txt);
+ * the surface starts as 0xcd.
+ */
+enum { WARP_PNT_SHIFT, WARP_PNT_OUT, WARP_DD, WARP_DPNT16 };
+
+typedef struct WarpCase {
+    const char *name;
+    int kind;
+    int cx, cy, w, h;           /* source and destination rectangle (w x h) */
+    int dx, dy;                 /* destination position */
+    const char *sha256;         /* board result */
+} WarpCase;
+
+static const WarpCase warp_cases[] = {
+    { "pnt shift", WARP_PNT_SHIFT, 0, 0, 64, 48, 0, 0,
+      "0358bdbeabb77244c19c2c57c4156abd0afb8e13592e0367fcf183947d779233" },
+    /* samples beyond every edge: transparent black */
+    { "pnt out", WARP_PNT_OUT, 0, 0, 64, 48, 0, 0,
+      "44cae76d756b726671a2ac968e014f0d27bd717cf1f24ceca5702653a68ec3e5" },
+    /* second deltas of a sheared grid */
+    { "ddpnt 8 bpp", WARP_DD, 0, 0, 64, 48, 0, 0,
+      "a2d32384c3d2e6dbb5350b3e7820564da060832b5038cf1b6d45e89c3db99c05" },
+    { "dpnt 16 bpp", WARP_DPNT16, 0, 0, 64, 48, 0, 0,
+      "fc4a206e115182577b5130ca23888e0d7ceff66faf764420f9a8c0e99aabe3ac" },
+    /* a source rectangle: buffer at its origin, clip window = its size */
+    { "pnt crop", WARP_PNT_SHIFT, 8, 4, 32, 24, 16, 8,
+      "039520b5ed8fe3cb30642528d7b1177ef3fc069dd56d53a0d586d5b345281ad6" },
+};
+
+static uint32_t xorshift32(uint32_t *s)
+{
+    *s ^= *s << 13;
+    *s ^= *s >> 17;
+    *s ^= *s << 5;
+    return *s;
+}
+
+static void run_warp_case(const WarpCase *c)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    enum { SW = 64, SH = 48, SSTRIDE = SW * BYTESPP };
+    enum { COORD_GPA = DST_GPA + 0x100000 };
+    uint8_t src[SW * SH * BYTESPP];
+    uint8_t dst[SW * SH * BYTESPP];
+    uint8_t coord[SW * SH * 4] = { };
+    uint32_t rng = 0x1badf00d;
+    uint64_t sbase = SRC_GPA + c->cy * SSTRIDE + c->cx * BYTESPP;
+    uint64_t dbase = DST_GPA + (c->dy * SW + c->dx) * BYTESPP;
+    uint32_t wctl, cbpp, start_x = 0, start_y = 0, delta = 0;
+    g_autofree char *sum = NULL;
+
+    for (int y = 0; y < SH; y++) {
+        for (int x = 0; x < SW; x++) {
+            uint8_t *p = &src[(y * SW + x) * BYTESPP];
+
+            p[0] = x * 4;
+            p[1] = y * 5;
+            p[2] = xorshift32(&rng) & 0xff;
+            p[3] = x * 255 / (SW - 1);
+        }
+    }
+
+    switch (c->kind) {
+    case WARP_DD:
+        /* WARPCOORDINATEMODE = DDPNT, 8 bpp, start and first vectors */
+        wctl = 0x00050208;
+        cbpp = 8;
+        start_x = 0x1f;
+        start_y = 0x1ffffc;
+        delta = 0x24fafa22;
+        rng = 0x77aa33;
+        for (int i = 0; i < c->w * c->h; i++) {
+            uint32_t r = xorshift32(&rng);
+            uint8_t nx = (r & 7) == 0 ? 1 : (r & 7) == 1 ? 0xf : 0;
+            uint8_t ny = ((r >> 8) & 7) == 0 ? 1 :
+                         ((r >> 8) & 7) == 1 ? 0xf : 0;
+
+            coord[i] = (nx << 4) | ny;
+        }
+        break;
+    case WARP_DPNT16:
+        /* DPNT: vectors, perturbed identity; (x, y) 4.4 each */
+        wctl = 0x00050110;
+        cbpp = 16;
+        start_x = 16;
+        start_y = 0x1ffff0;
+        rng = 0xd01d01;
+        for (int i = 0; i < c->w * c->h; i++) {
+            int vx = i % c->w ? 16 : 0, vy = i % c->w ? 0 : 16;
+
+            if (!(xorshift32(&rng) & 3)) {
+                vx += (int)(xorshift32(&rng) % 5) - 2;
+                vy += (int)(xorshift32(&rng) % 5) - 2;
+            }
+            stw_le_p(coord + 2 * i, ((vx & 0xff) << 8) | (vy & 0xff));
+        }
+        break;
+    default:
+        /* PNT, 32 bpp: x in the upper half, y in the lower, 1/16 pixel */
+        wctl = 0x00050020;
+        cbpp = 32;
+        for (int y = 0; y < c->h; y++) {
+            for (int x = 0; x < c->w; x++) {
+                int px, py;
+
+                if (c->kind == WARP_PNT_OUT) {
+                    px = x * 24 - 160;
+                    py = y * 24 - 120;
+                } else {
+                    px = x * 16 + 8 + 5;
+                    py = y * 16 + 8 + 11;
+                }
+                stl_le_p(coord + 4 * (y * c->w + x),
+                         ((uint32_t)(px & 0xffff) << 16) | (py & 0xffff));
+            }
+        }
+        break;
+    }
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    qtest_memwrite(qts, COORD_GPA, coord, sizeof(coord));
+    memset(dst, 0xcd, sizeof(dst));
+    qtest_memwrite(qts, DST_GPA, dst, sizeof(dst));
+
+    /* FetchRot9: the image */
+    hif_w2(qts, FR9_BASEADDRESS0, (uint32_t)sbase, (uint32_t)(sbase >> 32));
+    hif_w1(qts, FR9_SRCBUFATTR0, ATTR_SRC(SSTRIDE, BPP));
+    hif_w1(qts, FR9_SRCBUFDIM0, DIM(SW, SH));
+    hif_w1(qts, FR9_CCBITS0, CC_RGBA8888_BITS);
+    hif_w1(qts, FR9_CCSHIFT0, CC_RGBA8888_SHIFT);
+    hif_w1(qts, FR9_CLIPDIM0, DIM(c->w, c->h));
+    hif_w1(qts, FR9_FRAMEDIM, DIM(c->w, c->h));
+    hif_w1(qts, FR9_LAYERPROP0, SRCBUF_ENABLE | (1u << 30) | LP_ALPHASRC);
+    hif_w1(qts, FR9_WARPCONTROL, wctl);
+    hif_w1(qts, FR9_ARBSTARTX, start_x);
+    hif_w1(qts, FR9_ARBSTARTY, start_y);
+    hif_w1(qts, FR9_ARBDELTA, delta);
+    hif_w1(qts, FR9_CONTROL, 0x0040001a);   /* arbitrary raster, coordinates */
+    /* FetchEco9: the coordinate layer */
+    hif_w2(qts, FE9_BASEADDRESS0, COORD_GPA, 0);
+    hif_w1(qts, FE9_SRCBUFATTR0, ATTR_SRC(c->w * cbpp / 8, cbpp));
+    hif_w1(qts, FE9_SRCBUFDIM0, DIM(c->w, c->h));
+    hif_w1(qts, FE9_LAYEROFFSET0, 0);
+    hif_w1(qts, FE9_FRAMEDIM, DIM(c->w, c->h));
+    hif_w1(qts, STORE9_SRCSEL, SRCSEL_FETCHROT9);
+    hif_w2(qts, STORE9_BASEADDR0, (uint32_t)dbase, (uint32_t)(dbase >> 32));
+    hif_w1(qts, STORE9_DSTATTR0, ATTR_DST(SW * BYTESPP, BPP));
+    hif_w1(qts, STORE9_DSTDIM, DIM(SW, SH));
+    hif_w1(qts, STORE9_CCBITS, CC_RGBA8888_BITS);
+    hif_w1(qts, STORE9_CCSHIFT, CC_RGBA8888_SHIFT);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, dst, sizeof(dst));
+    sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, dst, sizeof(dst));
+    g_test_message("warp case %s", c->name);
+    g_assert_cmpstr(sum, ==, c->sha256);
+    qtest_quit(qts);
+}
+
+static void test_blit_warp(void)
+{
+    for (int i = 0; i < ARRAY_SIZE(warp_cases); i++) {
+        run_warp_case(&warp_cases[i]);
+    }
+}
+
 static uint32_t dpu_rd(QTestState *qts, uint32_t off)
 {
     return qtest_readl(qts, DPU_BASE + off);
@@ -1475,6 +1656,7 @@ int main(int argc, char **argv)
     qtest_add_func("imx95/blit/premultiplied", test_blit_premultiplied);
     qtest_add_func("imx95/blit/mirror", test_blit_mirror);
     qtest_add_func("imx95/blit/rotate", test_blit_rotate);
+    qtest_add_func("imx95/blit/warp", test_blit_warp);
     qtest_add_func("imx95/blit/fmt-rgb565-src", test_blit_fmt_rgb565_src);
     qtest_add_func("imx95/blit/fmt-rgb888-dst", test_blit_fmt_rgb888_dst);
     qtest_add_func("imx95/blit/fmt-x-src-blend", test_blit_fmt_x_src_blend);

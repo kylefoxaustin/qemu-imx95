@@ -6,9 +6,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Runs a fixed table of named libg2d cases (copy, clear, blend, rotate,
- * scale, clip, colour-space conversion) on deterministic inputs and writes
- * the raw destination buffer of each case to <outdir>/<name>.raw. Run on real
- * hardware, hash the files, and compare the model's output against the hashes.
+ * scale, clip, colour-space conversion, warp) on deterministic inputs and
+ * writes the raw destination buffer of each case to <outdir>/<name>.raw. Run
+ * on real hardware, hash the files, and compare the model's output against the
+ * hashes.
  *
  * Usage: g2d_ref <outdir>
  * Stdout: one line per case, "<name> OK" or "<name> UNSUPPORTED <rc>".
@@ -287,6 +288,23 @@ struct tcase {
     int cl, ct, cr, cb;         /* clipping rectangle */
     int csc;                    /* 0: none, 1: channel swap, 2: identity */
     int clrcolor;               /* K_CLEAR */
+    int warp;                   /* enum warp, W_NONE: no warp */
+};
+
+/* Warp coordinate buffers: how they are generated and in which format */
+enum warp {
+    W_NONE,
+    W_PNT_IDENT,                /* PNT, 32 bpp: identity */
+    W_PNT_SHIFT,                /* PNT, 32 bpp: fractional shift */
+    W_PNT_ZOOM,                 /* PNT, 32 bpp: non-dyadic magnification */
+    W_PNT_BARREL,               /* PNT, 32 bpp: mild barrel distortion */
+    W_PNT_OUT,                  /* PNT, 32 bpp: samples beyond every edge */
+    W_PNT_ROT,                  /* PNT, 32 bpp: rotation by about 20 deg */
+    W_DD_SPARSE,                /* DDPNT, 8 bpp: random +-1 second deltas */
+    W_DD_SPARSE2,               /* DDPNT, 8 bpp: other seed, sheared start */
+    W_DPNT16,                   /* DPNT, 16 bpp: perturbed identity */
+    W_DPNT32,                   /* DPNT, 32 bpp: perturbed identity */
+    W_PNT16,                    /* PNT, 16 bpp: small offsets */
 };
 
 #define BL(n, s, d, ...) \
@@ -410,7 +428,169 @@ static const struct tcase cases[] = {
     BL("blur_blend_ga", G2D_RGBA8888, G2D_RGBA8888,
        .flags = F_BLEND | F_DSTPAT | F_GALPHA | F_BLUR,
        .sfunc = G2D_ONE, .dfunc = G2D_ONE_MINUS_SRC_ALPHA, .ga = 0x80),
+
+    /* G2D_WARPING with a coordinate layer (see enum warp) */
+    BL("warp_pnt_ident", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_IDENT),
+    BL("warp_pnt_shift", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_SHIFT),
+    BL("warp_pnt_zoom", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_ZOOM),
+    BL("warp_pnt_barrel", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_BARREL),
+    BL("warp_pnt_out", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_OUT),
+    BL("warp_pnt_rot", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_ROT),
+    BL("warp_pnt_bgra", G2D_BGRA8888, G2D_BGRA8888, .warp = W_PNT_BARREL),
+    BL("warp_pnt_rgb565", G2D_RGBA8888, G2D_RGB565, .warp = W_PNT_BARREL),
+    /* libg2d wants source and destination rectangles and coordinates equal */
+    BL("warp_pnt_crop", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_SHIFT,
+       .sl = 8, .st = 4, .sr = 40, .sb = 28,
+       .dl = 16, .dt = 8, .dr = 48, .db = 32),
+    BL("warp_pnt_dstrect", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT_ROT,
+       .dw = 128, .dh = 96, .dl = 16, .dt = 8, .dr = 80, .db = 56),
+    BL("warp_dd_sparse", G2D_RGBA8888, G2D_RGBA8888, .warp = W_DD_SPARSE),
+    BL("warp_dd_sparse2", G2D_RGBA8888, G2D_RGBA8888, .warp = W_DD_SPARSE2),
+    BL("warp_dpnt16", G2D_RGBA8888, G2D_RGBA8888, .warp = W_DPNT16),
+    BL("warp_dpnt32", G2D_RGBA8888, G2D_RGBA8888, .warp = W_DPNT32),
+    BL("warp_pnt16", G2D_RGBA8888, G2D_RGBA8888, .warp = W_PNT16),
 };
+
+/* ------------------------------------------------- warp coordinate layer */
+
+#define COORD_ALLOC 16384       /* >= 64*48*4 */
+
+/* A coordinate in 1/16 pixel units, as the PNT formats store it. */
+static int16_t clamp16(int v)
+{
+    return v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+}
+
+/* Sample point (x16, y16) in 1/16 pixel units of output pixel (x, y). */
+static void warp_point(int kind, int x, int y, int w, int h, int *x16,
+                       int *y16)
+{
+    int dx = x * 2 - (w - 1), dy = y * 2 - (h - 1);
+    int r2 = dx * dx + dy * dy, f;
+
+    switch (kind) {
+    case W_PNT_SHIFT:
+        *x16 = x * 16 + 8 + 5;
+        *y16 = y * 16 + 8 + 11;
+        break;
+    case W_PNT_ZOOM:
+        *x16 = x * 13 + 8;
+        *y16 = y * 11 + 8;
+        break;
+    case W_PNT_BARREL:
+        f = 1024 + r2 / 24;
+        *x16 = (w - 1) * 8 + 8 + dx * 8 * f / 1024;
+        *y16 = (h - 1) * 8 + 8 + dy * 8 * f / 1024;
+        break;
+    case W_PNT_OUT:
+        *x16 = x * 24 - 160;
+        *y16 = y * 24 - 120;
+        break;
+    case W_PNT_ROT:
+        *x16 = (w - 1) * 8 + 8 + ((dx * 962 - dy * 350) * 8 >> 10);
+        *y16 = (h - 1) * 8 + 8 + ((dx * 350 + dy * 962) * 8 >> 10);
+        break;
+    default:
+        *x16 = x * 16 + 8;
+        *y16 = y * 16 + 8;
+        break;
+    }
+}
+
+/* Fill the coordinate buffer for a w x h output and describe it. */
+static void gen_warp(int kind, int w, int h, uint8_t *buf,
+                     struct g2d_warp_coordinates *c)
+{
+    int x, y;
+
+    memset(buf, 0, COORD_ALLOC);
+    c->width = w;
+    c->height = h;
+    c->format = G2D_WARP_MAP_PNT;
+    c->bpp = 32;
+    switch (kind) {
+    case W_DD_SPARSE:
+    case W_DD_SPARSE2:
+        c->format = G2D_WARP_MAP_DDPNT;
+        c->bpp = 8;
+        rng_seed(kind == W_DD_SPARSE ? 0x5eed1u : 0x77aa33u);
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                uint32_t r = rng_next();
+                uint8_t nx = (r & 7) == 0 ? 1 : (r & 7) == 1 ? 0xf : 0;
+                uint8_t ny = ((r >> 8) & 7) == 0 ? 1 :
+                             ((r >> 8) & 7) == 1 ? 0xf : 0;
+
+                buf[y * w + x] = (nx << 4) | ny;
+            }
+        }
+        if (kind == W_DD_SPARSE) {
+            c->arb_start_x = 16;
+            c->arb_start_y = 0x1ffff0;          /* -16 (16.5) */
+            c->arb_delta_xx = 0x20;
+            c->arb_delta_xy = 0;
+            c->arb_delta_yx = 0;
+            c->arb_delta_yy = 0x20;
+        } else {
+            c->arb_start_x = 0x1f;
+            c->arb_start_y = 0x1ffffc;
+            c->arb_delta_xx = 0x22;
+            c->arb_delta_xy = 0xfa;
+            c->arb_delta_yx = 0xfa;
+            c->arb_delta_yy = 0x24;
+        }
+        break;
+    case W_DPNT16:
+    case W_DPNT32:
+        c->format = G2D_WARP_MAP_DPNT;
+        c->bpp = kind == W_DPNT16 ? 16 : 32;
+        rng_seed(0xd01d01u);
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                int vx = x ? 16 : 0, vy = x ? 0 : 16;
+
+                if (!(rng_next() & 3)) {
+                    vx += (int)(rng_next() % 5) - 2;
+                    vy += (int)(rng_next() % 5) - 2;
+                }
+                if (kind == W_DPNT16) {
+                    ((uint16_t *)buf)[y * w + x] =
+                        ((vx & 0xff) << 8) | (vy & 0xff);
+                } else {
+                    ((uint32_t *)buf)[y * w + x] =
+                        ((uint32_t)(vx & 0xffff) << 16) | (vy & 0xffff);
+                }
+            }
+        }
+        c->arb_start_x = 16;
+        c->arb_start_y = 0x1ffff0;
+        break;
+    case W_PNT16:
+        c->bpp = 16;
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                int x16 = (x & 7) * 16 + 8 + ((x >> 3) & 1) * 3;
+                int y16 = (y & 7) * 16 + 8 + 5;
+
+                ((uint16_t *)buf)[y * w + x] =
+                    ((x16 & 0xff) << 8) | (y16 & 0xff);
+            }
+        }
+        break;
+    default:
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                int x16, y16;
+
+                warp_point(kind, x, y, w, h, &x16, &y16);
+                ((uint32_t *)buf)[y * w + x] =
+                    ((uint32_t)(uint16_t)clamp16(x16) << 16) |
+                    (uint16_t)clamp16(y16);
+            }
+        }
+        break;
+    }
+}
 
 /* ---------------------------------------------------------------- runner */
 
@@ -464,7 +644,8 @@ static int dump_file(const char *dir, const char *name, const void *data,
 
 /* Run one case. Returns 0 on success, nonzero libg2d/host error code. */
 static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
-                    struct g2d_buf *dbuf, const char *outdir)
+                    struct g2d_buf *dbuf, struct g2d_buf *cbuf,
+                    const char *outdir)
 {
     static const unsigned csc_swap[16] = {
         0x00, 0xff, 0x00, 0x00,  0xff, 0x00, 0x00, 0x00,
@@ -478,7 +659,7 @@ static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
     void *h = NULL;
     size_t off[3], dsize;
     int dw = c->dw ? c->dw : SW, dh = c->dh ? c->dh : SH;
-    int rc = 0, blend_on = 0, ga_on = 0, blur_on = 0;
+    int rc = 0, blend_on = 0, ga_on = 0, blur_on = 0, warp_on = 0;
 
     if (c->kind == K_BLIT) {
         if (is_yuv(c->sfmt)) {
@@ -539,11 +720,33 @@ static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
     if (!rc && (c->flags & F_CSC)) {
         rc = g2d_set_csc_matrix(h, c->csc == 1 ? csc_swap : csc_ident);
     }
+    if (!rc && c->warp) {
+        struct g2d_warp_coordinates wc;
+        int ww = (c->sr ? c->sr : SW) - c->sl;
+        int wh = (c->sb ? c->sb : SH) - c->st;
+
+        memset(&wc, 0, sizeof(wc));
+        gen_warp(c->warp, ww, wh, cbuf->buf_vaddr, &wc);
+        wc.addr = cbuf->buf_paddr;
+        if (g2d_cache_op(cbuf, G2D_CACHE_FLUSH)) {
+            rc = -2;
+        }
+        if (!rc) {
+            rc = g2d_enable(h, G2D_WARPING);
+            warp_on = !rc;
+        }
+        if (!rc) {
+            rc = g2d_set_warp_coordinates(h, &wc);
+        }
+    }
     if (!rc) {
         rc = c->kind == K_CLEAR ? g2d_clear(h, &dst) : g2d_blit(h, &src, &dst);
     }
     if (!rc) {
         rc = g2d_finish(h);
+    }
+    if (warp_on) {
+        g2d_disable(h, G2D_WARPING);
     }
     if (blur_on) {
         g2d_disable(h, G2D_BLUR);
@@ -568,7 +771,7 @@ static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
 
 int main(int argc, char **argv)
 {
-    struct g2d_buf *sbuf, *dbuf;
+    struct g2d_buf *sbuf, *dbuf, *cbuf;
     void *main_h = NULL;
     size_t i;
     int avail = 0;
@@ -603,7 +806,8 @@ int main(int argc, char **argv)
     }
     sbuf = g2d_alloc(SRC_ALLOC, 1);
     dbuf = g2d_alloc(DST_ALLOC, 1);
-    if (!sbuf || !dbuf) {
+    cbuf = g2d_alloc(COORD_ALLOC, 1);
+    if (!sbuf || !dbuf || !cbuf) {
         fprintf(stderr, "g2d_alloc failed\n");
         if (sbuf) {
             g2d_free(sbuf);
@@ -611,12 +815,15 @@ int main(int argc, char **argv)
         if (dbuf) {
             g2d_free(dbuf);
         }
+        if (cbuf) {
+            g2d_free(cbuf);
+        }
         g2d_close(main_h);
         return 1;
     }
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        int rc = run_case(&cases[i], sbuf, dbuf, argv[1]);
+        int rc = run_case(&cases[i], sbuf, dbuf, cbuf, argv[1]);
         char path[512];
 
         if (rc) {
@@ -631,6 +838,7 @@ int main(int argc, char **argv)
 
     g2d_free(sbuf);
     g2d_free(dbuf);
+    g2d_free(cbuf);
     g2d_close(main_h);
     return 0;
 }
