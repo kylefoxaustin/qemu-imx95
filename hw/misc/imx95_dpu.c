@@ -354,7 +354,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
  */
 #define BLIT_STORE9_SRCSEL        0xe100c
 #define BLIT_STORE9_SRC_FETCHROT9 0x05
-#define BLIT_STORE9_SRC_CSC       0x06   /* colour-space converter output */
 #define BLIT_FR9_BASEADDRESS0     0x80020
 #define BLIT_FR9_BASEADDRESSMSB0  0x80024
 #define BLIT_FR9_SRCBUFATTR0      0x80030   /* [15:0] stride-1; [21:16] bpp */
@@ -375,16 +374,29 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_STORE9_TRIGGER         0xe1014
 #define BLIT_STORE9_SYNC_TRIGGER    (1u << 0)
 /*
- * NV12 (2-plane 4:2:0) conversion. Store9 writes plane 0 = Y (BASEADDRESS0,
- * 8bpp) and plane 1 = interleaved Cb,Cr (BASEADDRESS1, half-res). For the
- * reverse, FetchDecode9 reads Y and FetchEco9 (0xa0000) reads the chroma plane.
+ * YUV buffers. A YUV source goes through FetchDecode9 (LAYERPROPERTY
+ * YUVCONVERSIONMODE [18:17] set), which converts it to RGB; the colour-space
+ * converter (Matrix9) is not used. FetchDecode9's CONTROL tells how the
+ * samples arrive: RasterMode [2:0] bit 2 = packed 4:2:2 (bit 1 then swaps the
+ * U and V positions), YUV422UpsamplingMode [5] = interpolate the chroma of
+ * the odd pixels, InputSelect [4:3] = 1 takes the chroma planes from the unit
+ * its PIXENGCFG DYNAMIC source select names: FetchEco9 (0xa0000) directly, or
+ * FetchRot9 which in turn takes FetchEco9 (I420 / YV12 put one plane in each).
+ * A YUV destination is Store9 with CONTROL YUVCONVERSIONMODE [17:16] set; see
+ * imx95_blit_copy_to_yuv().
  */
-#define BLIT_STORE9_BASEADDRESS1    0xe0038
-#define BLIT_STORE9_BASEADDRESSMSB1 0xe003c
-#define BLIT_STORE9_DSTBUFATTR1     0xe0040   /* UV plane stride */
-#define BLIT_FE9_BASEADDRESS0       0xa0010   /* FetchEco9 chroma source base */
-#define BLIT_FE9_BASEADDRESSMSB0    0xa0014
-#define BLIT_FE9_SRCBUFATTR0        0xa0020   /* [15:0] stride-1 */
+#define BLIT_FD9_CONTROL            0x90070
+#define BLIT_FD9_DYNAMIC            0x91008
+#define BLIT_FR9_DYNAMIC            0x86008
+#define BLIT_LINK_FETCHROT9         0x05
+#define BLIT_LINK_FETCHECO9         0x07
+#define BLIT_FD9_RASTER_YUV422      (1u << 2)
+#define BLIT_FD9_RASTER_SWAP        (1u << 1)
+#define BLIT_FD9_UPSAMPLE_INTERP    (1u << 5)
+#define BLIT_FD9_INPUT_COMPPACK     1   /* InputSelect [4:3] */
+#define BLIT_STORE9_CONTROL         0xe0064
+#define BLIT_STORE9_DSTBUFATTR(p)   (BLIT_STORE9_DSTBUFATTR0 + 0x10 * (p))
+#define BLIT_STORE9_BASE(p)         ((p) ? 0xe0038 + 0x10 * ((p) - 1) : 0xe0020)
 
 #define BLIT_SRCBUF_ENABLE       (1u << 31)
 #define BLIT_FR9_CONSTANTCOLOR0  0x8004c
@@ -1044,9 +1056,12 @@ typedef struct BlitFmt {
     uint8_t shift[4];   /* R, G, B, A bit positions */
 } BlitFmt;
 
-/* Decode a format; false if the registers do not describe an RGB layout. */
+/*
+ * Decode a format; false if the registers do not describe a valid layout.
+ * @yuv allows the component widths to add up to more than the pixel holds.
+ */
 static bool blit_fmt_decode(BlitFmt *f, uint32_t bpp, uint32_t bits,
-                            uint32_t shift)
+                            uint32_t shift, bool yuv)
 {
     uint32_t total = 0;
 
@@ -1070,8 +1085,8 @@ static bool blit_fmt_decode(BlitFmt *f, uint32_t bpp, uint32_t bits,
         }
         total += f->bits[c];
     }
-    /* A YUV layout (e.g. YUYV) has more component bits than the pixel */
-    return total && total <= bpp;
+    /* A packed YUV layout (e.g. YUYV) has more component bits than the pixel */
+    return total && (yuv || total <= bpp);
 }
 
 /* Widen the @w-bit value @v to @n bits by bit replication. */
@@ -1324,6 +1339,7 @@ static void imx95_blit_frame_size(IMX95DPUState *s, uint32_t *w, uint32_t *h)
  */
 #define BLIT_FU_FD9              0x90008
 #define BLIT_FU_FR9              0x80000
+#define BLIT_FU_FE9              0x9fff0   /* FetchEco9, chroma planes */
 #define BLIT_FU_BASEADDRESS0     0x20
 #define BLIT_FU_BASEADDRESSMSB0  0x24
 #define BLIT_FU_SRCBUFATTR0      0x30
@@ -1351,12 +1367,13 @@ static void imx95_blit_frame_size(IMX95DPUState *s, uint32_t *w, uint32_t *h)
 #define BLIT_RS_SWAP             (1u << 24)
 
 /* Format of a blit fetch unit's source buffer. */
-static bool imx95_blit_fu_format(IMX95DPUState *s, hwaddr fu, BlitFmt *f)
+static bool imx95_blit_fu_format(IMX95DPUState *s, hwaddr fu, BlitFmt *f,
+                                 bool yuv)
 {
     return blit_fmt_decode(f,
                            BLIT_FETCH_BPP(dpu_r(s, fu + BLIT_FU_SRCBUFATTR0)),
                            dpu_r(s, fu + BLIT_FU_CCBITS0),
-                           dpu_r(s, fu + BLIT_FU_CCSHIFT0));
+                           dpu_r(s, fu + BLIT_FU_CCSHIFT0), yuv);
 }
 
 /* Format of the Store9 destination buffer, @bpp being its bits per pixel. */
@@ -1364,7 +1381,28 @@ static bool imx95_blit_store_format(IMX95DPUState *s, uint32_t bpp,
                                     BlitFmt *f)
 {
     return blit_fmt_decode(f, bpp, dpu_r(s, BLIT_STORE9_CCBITS),
-                           dpu_r(s, BLIT_STORE9_CCSHIFT));
+                           dpu_r(s, BLIT_STORE9_CCSHIFT), false);
+}
+
+/*
+ * The buffer pixel (@sx, @sy) that frame pixel (@fx, @fy) samples, from the
+ * unit's FRAMERESAMPLING @rs and LAYEROFFSET @lo (see above); it may lie
+ * outside the buffer.
+ */
+static void blit_frame_to_buf(uint32_t rs, uint32_t lo, uint32_t fx,
+                              uint32_t fy, int32_t *sx, int32_t *sy)
+{
+    int32_t dx = BLIT_RS_DELTA(rs, 12), dy = BLIT_RS_DELTA(rs, 18);
+
+    if (rs & BLIT_RS_SWAP) {
+        *sx = (int32_t)fy * dy / 4;
+        *sy = (int32_t)fx * dx / 4;
+    } else {
+        *sx = (int32_t)fx * dx / 4;
+        *sy = (int32_t)fy * dy / 4;
+    }
+    *sx -= sextract32(lo, 0, 15);
+    *sy -= sextract32(lo, 16, 15);
 }
 
 /*
@@ -1384,13 +1422,12 @@ static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu,
     uint32_t lo = dpu_r(s, fu + BLIT_FU_LAYEROFFSET0);
     uint32_t rs = dpu_r(s, fu + BLIT_FU_FRAMERESAMPLING);
     uint32_t color = dpu_r(s, fu + BLIT_FU_CONSTANTCOLOR0);
-    int32_t dx = BLIT_RS_DELTA(rs, 12), dy = BLIT_RS_DELTA(rs, 18);
-    int32_t lox = sextract32(lo, 0, 15), loy = sextract32(lo, 16, 15);
     int32_t bw = BLIT_DIM_W(dim), bh = BLIT_DIM_H(dim);
     uint8_t cpix[4] = { color >> 24, color >> 16, color >> 8, color };
     uint32_t n = f->bpp / 8;
 
-    if (dx == 4 && dy == 4 && !(rs & BLIT_RS_SWAP) && lo == 0) {
+    if (BLIT_RS_DELTA(rs, 12) == 4 && BLIT_RS_DELTA(rs, 18) == 4 &&
+        !(rs & BLIT_RS_SWAP) && lo == 0) {
         cpu_physical_memory_read(base + (uint64_t)fy * stride, raw,
                                  (size_t)fw * n);
         blit_unpack_row(f, raw, px, fw);
@@ -1398,15 +1435,7 @@ static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu,
         for (uint32_t fx = 0; fx < fw; fx++) {
             int32_t sx, sy;
 
-            if (rs & BLIT_RS_SWAP) {
-                sx = (int32_t)fy * dy / 4;
-                sy = (int32_t)fx * dx / 4;
-            } else {
-                sx = (int32_t)fx * dx / 4;
-                sy = (int32_t)fy * dy / 4;
-            }
-            sx -= lox;
-            sy -= loy;
+            blit_frame_to_buf(rs, lo, fx, fy, &sx, &sy);
             if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) {
                 blit_px_from8(px + fx, cpix);
             } else {
@@ -1421,12 +1450,151 @@ static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu,
     dma_account("dpu", "blit", false, (size_t)fw * n);
 }
 
+/*
+ * YUV <-> RGB. The fetch units and Store9 convert with a full-range ITU-R
+ * BT.601 matrix on 10-bit values, as the i.MX 95 silicon does it; the 11-bit
+ * coefficients (the usual ones rounded to 1/2048), the rounding constants and
+ * the filters below were fitted to its output (libg2d YUV <-> RGBA8888 on
+ * every packed, semi-planar and planar format, all bytes identical), not
+ * taken from documentation. Mode 1 (limited range) and 3 (BT.709) of the
+ * conversion fields are not modelled and use the same matrix.
+ *
+ * To RGB, with y, u, v 8-bit components widened to 10 bits by replication:
+ *   R = y + ((2871 * (v - 514) + 872) >> 11)
+ *   G = y + ((-705 * (u - 514) - 1463 * (v - 514) + 689) >> 11)
+ *   B = y + ((3629 * (u - 514) + 995) >> 11)
+ * clamped to 0..1023 (514 is the widened 128).
+ */
+static void blit_yuv_to_rgb(BlitPix *o, uint32_t y, uint32_t u, uint32_t v)
+{
+    int32_t cu = (int32_t)u - 514, cv = (int32_t)v - 514;
+    int32_t rgb[3] = {
+        y + ((2871 * cv + 872) >> 11),
+        y + ((-705 * cu - 1463 * cv + 689) >> 11),
+        y + ((3629 * cu + 995) >> 11),
+    };
+
+    for (int c = 0; c < 3; c++) {
+        o->c[c] = MAX(0, MIN(1023, rgb[c]));
+    }
+}
+
+/*
+ * Frame line @fy of a YUV source on FetchDecode9 into @px as RGB. The source
+ * is packed 4:2:2, planar (luma here, chroma on FetchEco9 / FetchRot9) or
+ * plain 4:4:4 (Y, U, V in the R, G, B slots of a pixel). Packed chroma
+ * is co-sited with the even pixels: an odd pixel interpolates (average, rounded
+ * up) between its pair's chroma and the next pair's, the last pair repeats;
+ * planar chroma is replicated by the chroma units' own FRAMERESAMPLING.
+ */
+static void imx95_blit_fetch_yuv(IMX95DPUState *s, hwaddr fu,
+                                 const BlitFmt *f, uint32_t fy,
+                                 BlitPix *px, uint8_t *raw, uint32_t fw)
+{
+    uint32_t ctl = dpu_r(s, BLIT_FD9_CONTROL);
+
+    if (ctl & BLIT_FD9_RASTER_YUV422) {
+        uint64_t base = dpu_r(s, fu + BLIT_FU_BASEADDRESS0) |
+            ((uint64_t)dpu_r(s, fu + BLIT_FU_BASEADDRESSMSB0) << 32);
+        uint32_t stride = BLIT_ATTR_STRIDE(dpu_r(s, fu + BLIT_FU_SRCBUFATTR0));
+        uint32_t dim = dpu_r(s, fu + BLIT_FU_SRCBUFDIM0);
+        uint32_t lo = dpu_r(s, fu + BLIT_FU_LAYEROFFSET0);
+        uint32_t rs = dpu_r(s, fu + BLIT_FU_FRAMERESAMPLING);
+        uint32_t color = dpu_r(s, fu + BLIT_FU_CONSTANTCOLOR0);
+        uint8_t cpix[4] = { color >> 24, color >> 16, color >> 8, color };
+        int32_t bw = BLIT_DIM_W(dim), bh = BLIT_DIM_H(dim);
+        bool swap = ctl & BLIT_FD9_RASTER_SWAP;
+
+        for (uint32_t fx = 0; fx < fw; fx++) {
+            int32_t sx, sy;
+            uint8_t buf[8];
+            BlitPix p[4] = { };
+            uint32_t pb, avail, e0, o0, e1, o1, u, v;
+
+            blit_frame_to_buf(rs, lo, fx, fy, &sx, &sy);
+            if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) {
+                blit_px_from8(px + fx, cpix);
+                continue;
+            }
+            /* The pair holding the pixel and the pair after it, 2 bytes each */
+            pb = sx & ~1;
+            avail = MIN(4, bw - pb);
+            cpu_physical_memory_read(base + (uint64_t)sy * stride + pb * 2,
+                                     buf, avail * 2);
+            for (uint32_t i = 0; i < avail; i++) {
+                blit_unpack_px(f, lduw_le_p(buf + i * 2), &p[i]);
+            }
+            /* Even pixels carry U (V when swapped), odd pixels the other */
+            e0 = p[0].c[1];
+            o0 = avail > 1 ? p[1].c[1] : e0;
+            e1 = avail > 2 ? p[2].c[1] : e0;
+            o1 = avail > 3 ? p[3].c[1] : o0;
+            u = swap ? o0 : e0;
+            v = swap ? e0 : o0;
+            if ((ctl & BLIT_FD9_UPSAMPLE_INTERP) && (sx & 1)) {
+                u = (u + (swap ? o1 : e1) + 1) >> 1;
+                v = (v + (swap ? e1 : o1) + 1) >> 1;
+            }
+            px[fx] = p[sx & 1];
+            blit_yuv_to_rgb(px + fx, p[sx & 1].c[0], u, v);
+        }
+        dma_account("dpu", "blit", false, (size_t)fw * 2);
+        return;
+    }
+
+    imx95_blit_fetch_raw(s, fu, f, fy, px, raw, fw);
+    if (((ctl >> 3) & 3) == BLIT_FD9_INPUT_COMPPACK) {
+        /* Chroma planes: FetchEco9 first, FetchRot9 (nearer to us) over it */
+        g_autofree BlitPix *cpx = g_new(BlitPix, fw);
+        uint32_t link = dpu_r(s, BLIT_FD9_DYNAMIC) & 0x3f;
+        hwaddr chain[2];
+        int n = 0;
+
+        if (link == BLIT_LINK_FETCHROT9) {
+            link = dpu_r(s, BLIT_FR9_DYNAMIC) & 0x3f;
+            if (link == BLIT_LINK_FETCHECO9) {
+                chain[n++] = BLIT_FU_FE9;
+            }
+            chain[n++] = BLIT_FU_FR9;
+        } else if (link == BLIT_LINK_FETCHECO9) {
+            chain[n++] = BLIT_FU_FE9;
+        }
+        for (uint32_t x = 0; x < fw; x++) {
+            px[x].c[1] = px[x].c[2] = 514;      /* no chroma: neutral */
+        }
+        for (int i = 0; i < n; i++) {
+            BlitFmt cf;
+
+            if (!imx95_blit_fu_format(s, chain[i], &cf, true)) {
+                continue;
+            }
+            imx95_blit_fetch_raw(s, chain[i], &cf, fy, cpx, raw, fw);
+            for (uint32_t x = 0; x < fw; x++) {
+                if (cf.bits[1]) {
+                    px[x].c[1] = cpx[x].c[1];
+                }
+                if (cf.bits[2]) {
+                    px[x].c[2] = cpx[x].c[2];
+                }
+            }
+        }
+    }
+    for (uint32_t x = 0; x < fw; x++) {
+        blit_yuv_to_rgb(px + x, px[x].c[0], px[x].c[1], px[x].c[2]);
+    }
+}
+
 /* Same, with the unit's LAYERPROPERTY alpha controls applied. */
 static void imx95_blit_fetch_line(IMX95DPUState *s, hwaddr fu,
                                   const BlitFmt *f, uint32_t fy,
                                   BlitPix *px, uint8_t *raw, uint32_t fw)
 {
-    imx95_blit_fetch_raw(s, fu, f, fy, px, raw, fw);
+    if (fu == BLIT_FU_FD9 &&
+        (dpu_r(s, fu + BLIT_FU_LAYERPROPERTY0) & BLIT_LP_YUVCONV)) {
+        imx95_blit_fetch_yuv(s, fu, f, fy, px, raw, fw);
+    } else {
+        imx95_blit_fetch_raw(s, fu, f, fy, px, raw, fw);
+    }
     blit_layer_px(px, fw, dpu_r(s, fu + BLIT_FU_LAYERPROPERTY0),
                   dpu_r(s, fu + BLIT_FU_CONSTANTCOLOR0));
 }
@@ -1452,9 +1620,10 @@ static void imx95_blit_rotate(IMX95DPUState *s, uint32_t dbpp)
     if (dpu_r(s, BLIT_FR9_BASEADDRESS0) == 0 || dbase == 0) {
         return;
     }
-    if (!imx95_blit_fu_format(s, BLIT_FU_FR9, &sf) ||
+    if (!imx95_blit_fu_format(s, BLIT_FU_FR9, &sf, false) ||
         !imx95_blit_store_format(s, dbpp, &df) ||
-        (dpu_r(s, BLIT_FR9_LAYERPROPERTY0) & BLIT_LP_YUVCONV)) {
+        (dpu_r(s, BLIT_FR9_LAYERPROPERTY0) & BLIT_LP_YUVCONV) ||
+        ((dpu_r(s, BLIT_STORE9_CONTROL) >> 16) & 3)) {
         if (s->trace) {
             qemu_log("imx95-dpu: blit FetchRot9 convert (src %ubpp -> dst "
                      "%ubpp) not modelled — skipped\n",
@@ -1478,207 +1647,167 @@ static void imx95_blit_rotate(IMX95DPUState *s, uint32_t dbpp)
     }
 }
 
-/* RGBA8888 -> YUYV (4:2:2 packed, bytes Y0 U Y1 V), BT.601. */
-static void imx95_blit_rgba_to_yuyv(uint64_t sbase,
-                                    uint32_t sstride, uint64_t dbase,
-                                    uint32_t dstride, uint32_t w, uint32_t h)
-{
-    g_autofree uint8_t *srow = g_malloc((size_t)w * 4);
-    g_autofree uint8_t *drow = g_malloc((size_t)w * 2);
-
-    for (uint32_t y = 0; y < h; y++) {
-        cpu_physical_memory_read(sbase + (uint64_t)y * sstride, srow,
-                                 (size_t)w * 4);
-        dma_account("dpu", "blit", false, (size_t)w * 4);
-        for (uint32_t x = 0; x + 1 < w; x += 2) {
-            uint32_t p0 = ldl_le_p(srow + x * 4);
-            uint32_t p1 = ldl_le_p(srow + (x + 1) * 4);
-            uint8_t y0, u0, v0, y1, u1, v1;
-            /* G2D_RGBA8888 = bytes R,G,B,A: R is the low byte. */
-            imx95_rgb_to_yuv601(p0 & 0xff, (p0 >> 8) & 0xff,
-                                (p0 >> 16) & 0xff, &y0, &u0, &v0);
-            imx95_rgb_to_yuv601(p1 & 0xff, (p1 >> 8) & 0xff,
-                                (p1 >> 16) & 0xff, &y1, &u1, &v1);
-            drow[x * 2 + 0] = y0;
-            drow[x * 2 + 1] = (u0 + u1) / 2;
-            drow[x * 2 + 2] = y1;
-            drow[x * 2 + 3] = (v0 + v1) / 2;
-        }
-        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, drow,
-                                  (size_t)w * 2);
-        dma_account("dpu", "blit", true, (size_t)w * 2);
-    }
-}
-
-/* YUYV -> RGBA8888, BT.601. */
-static void imx95_blit_yuyv_to_rgba(uint64_t sbase,
-                                    uint32_t sstride, uint64_t dbase,
-                                    uint32_t dstride, uint32_t w, uint32_t h)
-{
-    g_autofree uint8_t *srow = g_malloc((size_t)w * 2);
-    g_autofree uint8_t *drow = g_malloc((size_t)w * 4);
-
-    for (uint32_t y = 0; y < h; y++) {
-        cpu_physical_memory_read(sbase + (uint64_t)y * sstride, srow,
-                                 (size_t)w * 2);
-        dma_account("dpu", "blit", false, (size_t)w * 2);
-        for (uint32_t x = 0; x + 1 < w; x += 2) {
-            uint8_t y0 = srow[x * 2 + 0], u = srow[x * 2 + 1];
-            uint8_t y1 = srow[x * 2 + 2], v = srow[x * 2 + 3];
-            uint8_t r, g, b;
-            imx95_yuv601_to_rgb(y0, u, v, &r, &g, &b);
-            stl_le_p(drow + x * 4, r | (g << 8) | (b << 16) | 0xff000000u);
-            imx95_yuv601_to_rgb(y1, u, v, &r, &g, &b);
-            stl_le_p(drow + (x + 1) * 4,
-                     r | (g << 8) | (b << 16) | 0xff000000u);
-        }
-        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, drow,
-                                  (size_t)w * 4);
-        dma_account("dpu", "blit", true, (size_t)w * 4);
-    }
-}
-
 /*
- * RGBA8888 -> NV12: Y to plane 0 (full res), interleaved Cb,Cr to plane 1 at
- * 4:2:0 (one chroma pair per 2x2 luma block, horizontally averaged).
+ * Destination planes of a YUV Store9. Each of the three planes (base address,
+ * DESTINATIONBUFFERATTRIBUTES0..2) has its stride [15:0], its bits per pixel
+ * [31:24], the components it holds in [23:20] (alpha, R = Y, G = U, B = V;
+ * the Y plane of NV12 reads 0x2, the UV plane 0xc, I420's U and V planes 0x4
+ * and 0x8) and the chroma sub-sampling in [18:17] (bit 17 horizontal, bit 18
+ * vertical). The components sit in the plane's pixel as COLORCOMPONENTBITS /
+ * COLORCOMPONENTSHIFT say, so NV12 and NV21 differ only in those shifts.
  */
-static void imx95_blit_rgba_to_nv12(uint64_t sbase,
-                                    uint32_t sstride, uint64_t ybase,
-                                    uint32_t ystride, uint64_t cbase,
-                                    uint32_t cstride, uint32_t w, uint32_t h)
+typedef struct BlitYuvPlane {
+    uint64_t base;
+    uint32_t stride;
+    BlitFmt f;
+    bool hsub, vsub;
+} BlitYuvPlane;
+
+static bool blit_yuv_plane(IMX95DPUState *s, int p, BlitYuvPlane *pl)
 {
-    g_autofree uint8_t *srow = g_malloc((size_t)w * 4);
-    g_autofree uint8_t *yrow = g_malloc((size_t)w);
-    g_autofree uint8_t *crow = g_malloc((size_t)w);
+    uint32_t attr = dpu_r(s, BLIT_STORE9_DSTBUFATTR(p));
+    uint32_t comps = (attr >> 20) & 0xf;
+    uint32_t bits = dpu_r(s, BLIT_STORE9_CCBITS);
+    uint32_t shift = dpu_r(s, BLIT_STORE9_CCSHIFT);
+    BlitFmt *f = &pl->f;
 
-    for (uint32_t y = 0; y < h; y++) {
-        cpu_physical_memory_read(sbase + (uint64_t)y * sstride, srow,
-                                 (size_t)w * 4);
-        dma_account("dpu", "blit", false, (size_t)w * 4);
-        for (uint32_t x = 0; x < w; x++) {
-            uint32_t p = ldl_le_p(srow + x * 4);
-            uint8_t yy, uu, vv;
-            imx95_rgb_to_yuv601(p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff,
-                                &yy, &uu, &vv);
-            yrow[x] = yy;
-        }
-        cpu_physical_memory_write(ybase + (uint64_t)y * ystride, yrow,
-                                  (size_t)w);
-        dma_account("dpu", "blit", true, (size_t)w);
-        if ((y & 1) == 0) {                 /* one chroma row per 2 luma rows */
-            for (uint32_t x = 0; x + 1 < w; x += 2) {
-                uint32_t p0 = ldl_le_p(srow + x * 4);
-                uint32_t p1 = ldl_le_p(srow + (x + 1) * 4);
-                uint8_t y0, u0, v0, y1, u1, v1;
-                imx95_rgb_to_yuv601(p0 & 0xff, (p0 >> 8) & 0xff,
-                                    (p0 >> 16) & 0xff, &y0, &u0, &v0);
-                imx95_rgb_to_yuv601(p1 & 0xff, (p1 >> 8) & 0xff,
-                                    (p1 >> 16) & 0xff, &y1, &u1, &v1);
-                crow[x + 0] = (u0 + u1) / 2;
-                crow[x + 1] = (v0 + v1) / 2;
-            }
-            cpu_physical_memory_write(cbase + (uint64_t)(y / 2) * cstride,
-                                      crow, (size_t)w);
-            dma_account("dpu", "blit", true, (size_t)w);
-        }
-    }
-}
-
-/* NV12 -> RGBA8888: Y from plane 0, Cb,Cr from plane 1 (half-res). */
-static void imx95_blit_nv12_to_rgba(uint64_t ybase,
-                                    uint32_t ystride, uint64_t cbase,
-                                    uint32_t cstride, uint64_t dbase,
-                                    uint32_t dstride, uint32_t w, uint32_t h)
-{
-    g_autofree uint8_t *yrow = g_malloc((size_t)w);
-    g_autofree uint8_t *crow = g_malloc((size_t)w);
-    g_autofree uint8_t *drow = g_malloc((size_t)w * 4);
-
-    for (uint32_t y = 0; y < h; y++) {
-        cpu_physical_memory_read(ybase + (uint64_t)y * ystride, yrow,
-                                 (size_t)w);
-        dma_account("dpu", "blit", false, (size_t)w);
-        cpu_physical_memory_read(cbase + (uint64_t)(y / 2) * cstride, crow,
-                                 (size_t)w);
-        dma_account("dpu", "blit", false, (size_t)w);
-        for (uint32_t x = 0; x < w; x++) {
-            uint32_t ci = (x / 2) * 2;
-            uint8_t r, g, b;
-            imx95_yuv601_to_rgb(yrow[x], crow[ci], crow[ci + 1], &r, &g, &b);
-            stl_le_p(drow + x * 4, r | (g << 8) | (b << 16) | 0xff000000u);
-        }
-        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, drow,
-                                  (size_t)w * 4);
-        dma_account("dpu", "blit", true, (size_t)w * 4);
-    }
-}
-
-/*
- * CSC path (Store9 fed by the colour-space converter, src-select 0x06): convert
- * between RGBA8888 and YUYV (4:2:2 packed) or NV12 (2-plane 4:2:0), BT.601. The
- * luma/RGB source is FetchDecode9 (like a copy); NV12's chroma is the Store9
- * plane 1 (write) or FetchEco9 (read). Returns true if a conversion ran, so a
- * non-conversion blit (e.g. a copy with a stale CSC select) falls through.
- */
-static bool imx95_blit_convert(IMX95DPUState *s)
-{
-    uint32_t sattr = dpu_r(s, BLIT_FD9_SRCBUFATTR0);
-    uint32_t dattr = dpu_r(s, BLIT_STORE9_DSTBUFATTR0);
-    uint64_t sbase = dpu_r(s, BLIT_FD9_BASEADDRESS0) |
-                     ((uint64_t)dpu_r(s, BLIT_FD9_BASEADDRESSMSB0) << 32);
-    uint64_t dbase = dpu_r(s, BLIT_STORE9_BASEADDRESS0) |
-                     ((uint64_t)dpu_r(s, BLIT_STORE9_BASEADDRESSMSB0) << 32);
-    uint32_t sstride = BLIT_ATTR_STRIDE(sattr);
-    uint32_t dstride = BLIT_ATTR_STRIDE(dattr);
-    uint32_t sbpp = BLIT_FETCH_BPP(sattr);
-    uint32_t dbpp = BLIT_STORE_BPP(dattr) ? BLIT_STORE_BPP(dattr) : 32;
-    uint32_t w, h;
-    BlitFmt df;
-
-    imx95_blit_frame_size(s, &w, &h);
-    if (sbase == 0 || dbase == 0 || w < 2 || h == 0) {
+    pl->base = dpu_r(s, BLIT_STORE9_BASE(p)) |
+               ((uint64_t)dpu_r(s, BLIT_STORE9_BASE(p) + 4) << 32);
+    pl->stride = BLIT_ATTR_STRIDE(attr);
+    pl->hsub = attr & (1u << 17);
+    pl->vsub = attr & (1u << 18);
+    f->bpp = BLIT_STORE_BPP(attr);
+    if (!comps || !pl->base || f->bpp < 8 || f->bpp > 32 || f->bpp % 8) {
         return false;
     }
-    /*
-     * Only a YUV source (conversion mode set) or a destination whose layout
-     * is no RGB format (YUYV) or that has one byte per pixel (NV12 luma) is a
-     * colour conversion; RGB to RGB formats take the generic path.
-     */
-    if (!(dpu_r(s, BLIT_FD9_LAYERPROPERTY0) & BLIT_LP_YUVCONV) &&
-        dbpp != 8 && imx95_blit_store_format(s, dbpp, &df)) {
-        return false;
-    }
-    if (sbpp == 32 && dbpp == 16) {                  /* RGBA8888 -> YUYV */
-        imx95_blit_rgba_to_yuyv(sbase, sstride, dbase, dstride, w, h);
-    } else if (sbpp == 16 && dbpp == 32) {           /* YUYV -> RGBA8888 */
-        imx95_blit_yuyv_to_rgba(sbase, sstride, dbase, dstride, w, h);
-    } else if (sbpp == 32 && dbpp == 8) {            /* RGBA8888 -> NV12 */
-        uint32_t cmsb = dpu_r(s, BLIT_STORE9_BASEADDRESSMSB1);
-        uint64_t cbase = dpu_r(s, BLIT_STORE9_BASEADDRESS1) |
-                         ((uint64_t)cmsb << 32);
-        uint32_t cstride = BLIT_ATTR_STRIDE(dpu_r(s, BLIT_STORE9_DSTBUFATTR1));
-        if (cbase == 0) {
+    for (int c = 0; c < 4; c++) {
+        int sh = 24 - 8 * c;
+        bool present = comps & (1u << (c == 3 ? 0 : c + 1));
+
+        f->bits[c] = present ? (bits >> sh) & 0x1f : 0;
+        f->shift[c] = (shift >> sh) & 0x1f;
+        if (f->bits[c] > 10 || (f->bits[c] &&
+                                f->shift[c] + f->bits[c] > f->bpp)) {
             return false;
         }
-        imx95_blit_rgba_to_nv12(sbase, sstride, dbase, dstride,
-                                cbase, cstride, w, h);
-    } else if (sbpp == 8 && dbpp == 32) {            /* NV12 -> RGBA8888 */
-        uint64_t cbase = dpu_r(s, BLIT_FE9_BASEADDRESS0) |
-                         ((uint64_t)dpu_r(s, BLIT_FE9_BASEADDRESSMSB0) << 32);
-        uint32_t cstride = BLIT_ATTR_STRIDE(dpu_r(s, BLIT_FE9_SRCBUFATTR0));
-        if (cbase == 0) {
-            return false;
-        }
-        imx95_blit_nv12_to_rgba(sbase, sstride, cbase, cstride,
-                                dbase, dstride, w, h);
-    } else {
-        return false;
-    }
-    if (s->trace) {
-        qemu_log("imx95-dpu: blit CONVERT src %ubpp -> dst %ubpp %ux%u "
-                 "dst=0x%" PRIx64 "\n", sbpp, dbpp, w, h, dbase);
     }
     return true;
+}
+
+/*
+ * Copy to a YUV destination: the frame from FetchDecode9 (@sfmt, RGB or YUV)
+ * becomes 4:2:2 packed (Store9 CONTROL RasterMode [19:18] = 1, or 3 for V
+ * before U) or planar, in the Store9 planes. Per pixel the 10-bit RGB turns
+ * into Y, U and V with the full-range BT.601 matrix (11-bit coefficients),
+ *   Y = (612 R + 1202 G + 234 B + 1024) >> 11
+ *   U = ((-346 R - 678 G + 1024 B + 1024) >> 11) + 514
+ *   V = ((1024 R - 858 G - 166 B + 1024) >> 11) + 514
+ * clamped to 0..1023, and the top 8 bits are stored. Chroma is sub-sampled
+ * horizontally with a 1-2-1 filter ((a + 2 b + c + 2) >> 2, edges repeated)
+ * centred on the even pixels. Packed formats store the U sample in the even
+ * and the V sample in the odd pixel. Planar formats additionally average each
+ * chroma row with the row above ((a + b + 1) >> 1, the first row with
+ * itself) and a plane with the vertical sub-sampling flag keeps the odd rows
+ * only. Fitted to the output of i.MX 95 silicon for all ten libg2d YUV
+ * destination formats. 4:4:4 planes get the unfiltered values.
+ */
+static void imx95_blit_copy_to_yuv(IMX95DPUState *s, const BlitFmt *sfmt,
+                                   uint32_t w, uint32_t h)
+{
+    uint32_t ctl = dpu_r(s, BLIT_STORE9_CONTROL);
+    bool packed = (ctl >> 18) & 1;
+    bool swap = ((ctl >> 18) & 3) == 3;
+    uint32_t ns = (w + 1) / 2;
+    BlitYuvPlane pl[3] = { };
+    bool used[3] = { };
+    g_autofree BlitPix *spx = g_new(BlitPix, w);
+    g_autofree BlitPix *out = g_new(BlitPix, w);
+    g_autofree uint8_t *raw = g_malloc((size_t)w * 4);
+    g_autofree uint16_t *yy = g_new0(uint16_t, 3 * w + 6 * ns);
+    uint16_t *u1 = yy + w, *v1 = u1 + w, *uf = v1 + w, *vf = uf + ns;
+    uint16_t *pu = vf + ns, *pv = pu + ns, *cu = pv + ns, *cv = cu + ns;
+
+    if ((ctl >> 20) & 3) {
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit YUV422 downsampling mode "
+                      "%u (only 1, linear co-aligned, is modelled)\n",
+                      (ctl >> 20) & 3);
+    }
+    for (int p = 0; p < (packed ? 1 : 3); p++) {
+        used[p] = blit_yuv_plane(s, p, &pl[p]);
+    }
+    if (!used[0]) {
+        if (s->trace) {
+            qemu_log("imx95-dpu: blit YUV destination not modelled — "
+                     "skipped\n");
+        }
+        return;
+    }
+
+    for (uint32_t y = 0; y < h; y++) {
+        imx95_blit_fetch_line(s, BLIT_FU_FD9, sfmt, y, spx, raw, w);
+        for (uint32_t x = 0; x < w; x++) {
+            int32_t r = spx[x].c[0], g = spx[x].c[1], b = spx[x].c[2];
+
+            yy[x] = MIN(1023, (612 * r + 1202 * g + 234 * b + 1024) >> 11);
+            u1[x] = MAX(0, MIN(1023, ((-346 * r - 678 * g + 1024 * b + 1024)
+                                      >> 11) + 514));
+            v1[x] = MAX(0, MIN(1023, ((1024 * r - 858 * g - 166 * b + 1024)
+                                      >> 11) + 514));
+        }
+        for (uint32_t i = 0; i < ns; i++) {
+            uint32_t x = 2 * i, l = x ? x - 1 : 0, r = MIN(x + 1, w - 1);
+
+            uf[i] = (u1[l] + 2 * u1[x] + u1[r] + 2) >> 2;
+            vf[i] = (v1[l] + 2 * v1[x] + v1[r] + 2) >> 2;
+            cu[i] = (pu[i] + uf[i] + 1) >> 1;
+            cv[i] = (pv[i] + vf[i] + 1) >> 1;
+            if (!y) {
+                cu[i] = uf[i];
+                cv[i] = vf[i];
+            }
+        }
+        for (int p = 0; p < (packed ? 1 : 3); p++) {
+            const BlitFmt *f = &pl[p].f;
+            uint32_t n = pl[p].hsub ? ns : w;
+            uint32_t row = y;
+
+            if (!used[p] || (pl[p].vsub && !(y & 1))) {
+                continue;
+            }
+            for (uint32_t i = 0; i < n; i++) {
+                BlitPix *o = out + i;
+
+                o->a = 0;
+                if (packed) {
+                    /* U on the even pixels (V when swapped), V on the odd */
+                    o->c[0] = yy[i];
+                    o->c[1] = o->c[2] = ((i & 1) ^ swap) ? vf[i / 2]
+                                                         : uf[i / 2];
+                } else if (pl[p].hsub) {
+                    o->c[0] = yy[2 * i];
+                    o->c[1] = cu[i];
+                    o->c[2] = cv[i];
+                } else {
+                    o->c[0] = yy[i];
+                    o->c[1] = u1[i];
+                    o->c[2] = v1[i];
+                }
+            }
+            if (pl[p].vsub) {
+                row = y / 2;
+            }
+            blit_pack_row(f, out, raw, n);
+            cpu_physical_memory_write(pl[p].base + (uint64_t)row * pl[p].stride,
+                                      raw, (size_t)n * (f->bpp / 8));
+            dma_account("dpu", "blit", true, (size_t)n * (f->bpp / 8));
+        }
+        memcpy(pu, uf, ns * sizeof(*pu));
+        memcpy(pv, vf, ns * sizeof(*pv));
+    }
+    if (s->trace) {
+        qemu_log("imx95-dpu: blit YUV store %ux%u %s dst=0x%" PRIx64 "\n",
+                 w, h, packed ? "packed" : "planar", pl[0].base);
+    }
 }
 
 static void imx95_blit_run(IMX95DPUState *s)
@@ -1703,10 +1832,18 @@ static void imx95_blit_run(IMX95DPUState *s)
         BLIT_BLEND9_CLKEN(dpu_r(s, BLIT_PIXENGCFG_BLEND9_DYN)) != 0 &&
         (dpu_r(s, BLIT_BLEND9_CONTROL) & BLIT_BLEND9_MODE_BLEND);
     BlitFmt sfmt, dfmt;
-    bool dfmt_ok = imx95_blit_store_format(s, dbpp, &dfmt);
+    /* The source is converted from YUV (FetchDecode9), the destination to it */
+    bool src_yuv = sprop & BLIT_LP_YUVCONV;
+    bool dst_yuv = (dpu_r(s, BLIT_STORE9_CONTROL) >> 16) & 3;
+    bool dfmt_ok = !dst_yuv && imx95_blit_store_format(s, dbpp, &dfmt);
+    bool sfmt_ok = copy && imx95_blit_fu_format(s, BLIT_FU_FD9, &sfmt, src_yuv);
     /* Both buffers are RGB formats the generic pixel path handles */
-    bool rgb = copy && dfmt_ok && !(sprop & BLIT_LP_YUVCONV) &&
-        imx95_blit_fu_format(s, BLIT_FU_FD9, &sfmt);
+    bool rgb = copy && sfmt_ok && dfmt_ok && !src_yuv;
+    /* One of them is a YUV format (a packed source needs 16 bits per pixel) */
+    bool yuv = copy && sfmt_ok && (src_yuv || dst_yuv) &&
+        (dst_yuv || dfmt_ok) &&
+        (!src_yuv || !(dpu_r(s, BLIT_FD9_CONTROL) & BLIT_FD9_RASTER_YUV422) ||
+         sfmt.bpp == 16);
 
     imx95_blit_frame_size(s, &w, &h);
 
@@ -1729,15 +1866,6 @@ static void imx95_blit_run(IMX95DPUState *s)
         imx95_blit_rotate(s, dbpp);
         return;
     }
-    /*
-     * CSC unit feeds Store9 => RGBA<->YUYV/NV12 colour convert (BT.601). It
-     * returns false for a non-conversion blit (e.g. a copy that left the CSC
-     * select stale), which then falls through to the copy/scale path below.
-     */
-    if (store_src == BLIT_STORE9_SRC_CSC && imx95_blit_convert(s)) {
-        return;
-    }
-
     if (copy) {
         /*
          * The frame is the source rectangle; a scaler in scaling mode resizes
@@ -1763,7 +1891,7 @@ static void imx95_blit_run(IMX95DPUState *s)
         }
         scale = sw != w || sh != h;
 
-        if (!rgb && BLIT_FETCH_BPP(sattr) != dbpp) {
+        if (!rgb && !yuv && BLIT_FETCH_BPP(sattr) != dbpp) {
             if (s->trace) {
                 qemu_log("imx95-dpu: blit format-convert (src %ubpp -> dst "
                          "%ubpp) not modelled — skipped\n",
@@ -1884,12 +2012,21 @@ static void imx95_blit_run(IMX95DPUState *s)
             }
             return;
         }
-        g_autofree uint8_t *row = g_malloc((size_t)w * 4);
-        g_autofree BlitPix *px = rgb ? g_new(BlitPix, w) : NULL;
+        g_autofree uint8_t *row = NULL;
+        g_autofree BlitPix *px = NULL;
 
+        if (yuv && dst_yuv) {
+            imx95_blit_copy_to_yuv(s, &sfmt, w, h);
+            return;
+        }
+        row = g_malloc((size_t)w * 4);
+        px = (rgb || yuv) ? g_new(BlitPix, w) : NULL;
         for (uint32_t y = 0; y < h; y++) {
-            if (rgb) {
-                /* Any RGB format pair: honour mirroring and alpha controls */
+            if (rgb || yuv) {
+                /*
+                 * Any RGB format pair, or a YUV source converted on the way:
+                 * honour mirroring and alpha controls
+                 */
                 imx95_blit_fetch_line(s, BLIT_FU_FD9, &sfmt, y, px, row, w);
                 blit_pack_row(&dfmt, px, row, w);
             } else {

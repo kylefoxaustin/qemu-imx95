@@ -38,6 +38,30 @@
 #define FD9_RESAMPLING    0x90064
 #define SRCBUF_ENABLE     (1u << 31)
 
+/*
+ * YUV: FetchDecode9 converts a YUV source (LAYERPROPERTY mode [18:17], 2 =
+ * full-range BT.601) and takes its chroma planes from FetchEco9; Store9 turns
+ * the frame into YUV (CONTROL conversion mode [17:16], raster mode [19:18]).
+ */
+#define FD9_CONTROL       0x90070
+#define FD9_DYNAMIC       0x91008
+#define LP_YUV601F        (2u << 17)
+#define FD9_PACKED_YUV422 0x24          /* RasterMode YUV422, interpolate */
+#define FD9_COMPPACK      0x28          /* chroma from the unit in DYNAMIC */
+#define LINK_FETCHECO9    0x07
+
+#define FE9_BASEADDRESS0  0xa0010
+#define FE9_SRCBUFATTR0   0xa0020
+#define FE9_SRCBUFDIM0    0xa0024
+#define FE9_CCBITS0       0xa0028
+#define FE9_CCSHIFT0      0xa002c
+#define FE9_FRAMEDIM      0xa0048
+#define FE9_RESAMPLING    0xa004c
+
+#define STORE9_BASEADDR1  0xe0038
+#define STORE9_DSTATTR1   0xe0040
+#define STORE9_CONTROL    0xe0064
+
 /* FetchRot9: rotation source and the blend's destination read. */
 #define FR9_BASEADDRESS0  0x80020
 #define FR9_SRCBUFATTR0   0x80030
@@ -680,6 +704,202 @@ static void test_blit_premultiplied(void)
 }
 
 /* Source pixel (x, y) holds the word y * W + x; check dst(x, y) == src(f). */
+/*
+ * YUV tests. Inputs and expected bytes are from libg2d on an i.MX 95 board
+ * (g2d_ref's YUV patterns, a few pixels of them): the conversion, the chroma
+ * resampling and the plane layouts are the board's.
+ */
+
+/*
+ * YUYV -> RGBA8888: 8 pixels of row 3, from a 10 pixel buffer so that the
+ * odd pixels interpolate between their pair's chroma and the next pair's,
+ * also for the last one.
+ */
+static void test_blit_yuv_packed_src(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t src[] = {
+        0x18, 0x15, 0x1a, 0x24, 0x1f, 0x22, 0x20, 0x22,
+        0x26, 0x2f, 0x28, 0x2e, 0x29, 0x2d, 0x2b, 0x23,
+        0x34, 0x3f, 0x31, 0x28,
+    };
+    static const uint8_t want[] = {
+        0x00, 0x7f, 0x00, 0xff, 0x00, 0x7f, 0x00, 0xff,
+        0x00, 0x83, 0x00, 0xff, 0x00, 0x7d, 0x00, 0xff,
+        0x00, 0x7d, 0x00, 0xff, 0x00, 0x83, 0x00, 0xff,
+        0x00, 0x88, 0x00, 0xff, 0x00, 0x85, 0x00, 0xff,
+    };
+    uint8_t got[sizeof(want)];
+
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    memset(got, 0xcd, sizeof(got));
+    qtest_memwrite(qts, DST_GPA, got, sizeof(got));
+    hif_w2(qts, FD9_BASEADDRESS0, (uint32_t)SRC_GPA, 0);
+    hif_w1(qts, FD9_SRCBUFATTR0, ATTR_SRC(20, 16));
+    hif_w1(qts, FD9_SRCBUFDIM0, DIM(10, 1));
+    hif_w1(qts, FD9_CCBITS0, CC(8, 8, 8, 0));
+    hif_w1(qts, FD9_CCSHIFT0, CC(0, 8, 8, 0));      /* Y0 U Y1 V */
+    hif_w1(qts, FD9_FRAMEDIM, DIM(8, 1));
+    hif_w1(qts, FD9_CONTROL, FD9_PACKED_YUV422);
+    hif_w1(qts, FD9_LAYERPROP0, SRCBUF_ENABLE | LP_YUV601F);
+    set_row_dst(qts, DST_GPA, 8, 32, CC_RGBA8888_BITS, CC_RGBA8888_SHIFT);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+    qtest_quit(qts);
+}
+
+/*
+ * NV12 -> RGBA8888: FetchDecode9 reads the luma, FetchEco9 the interleaved
+ * U, V plane at half resolution and replicates it over 2 x 2 pixels. Rows
+ * 4 and 5 (one chroma row) of g2d_ref's pattern, pixels 0..7.
+ */
+static void test_blit_yuv_nv12_src(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t luma[] = {
+        0x1d, 0x1b, 0x22, 0x21, 0x26, 0x2b, 0x2f, 0x30,
+        0x21, 0x1f, 0x25, 0x29, 0x2d, 0x2a, 0x2c, 0x36,
+    };
+    static const uint8_t chroma[] = {
+        0x1b, 0x33, 0x25, 0x30, 0x26, 0x2c, 0x34, 0x30,
+    };
+    static const uint8_t want[] = {
+        0x00, 0x77, 0x00, 0xff, 0x00, 0x75, 0x00, 0xff,
+        0x00, 0x7b, 0x00, 0xff, 0x00, 0x7a, 0x00, 0xff,
+        0x00, 0x81, 0x00, 0xff, 0x00, 0x86, 0x00, 0xff,
+        0x00, 0x82, 0x00, 0xff, 0x00, 0x83, 0x00, 0xff,
+        0x00, 0x7b, 0x00, 0xff, 0x00, 0x79, 0x00, 0xff,
+        0x00, 0x7e, 0x00, 0xff, 0x00, 0x82, 0x00, 0xff,
+        0x00, 0x88, 0x00, 0xff, 0x00, 0x85, 0x00, 0xff,
+        0x00, 0x7f, 0x00, 0xff, 0x00, 0x89, 0x00, 0xff,
+    };
+    uint8_t got[sizeof(want)];
+
+    qtest_memwrite(qts, SRC_GPA, luma, sizeof(luma));
+    qtest_memwrite(qts, SRC_GPA + 0x100, chroma, sizeof(chroma));
+    memset(got, 0xcd, sizeof(got));
+    qtest_memwrite(qts, DST_GPA, got, sizeof(got));
+    hif_w2(qts, FD9_BASEADDRESS0, (uint32_t)SRC_GPA, 0);
+    hif_w1(qts, FD9_SRCBUFATTR0, ATTR_SRC(8, 8));
+    hif_w1(qts, FD9_SRCBUFDIM0, DIM(8, 2));
+    hif_w1(qts, FD9_CCBITS0, CC(8, 0, 0, 0));       /* Y */
+    hif_w1(qts, FD9_CCSHIFT0, 0);
+    hif_w1(qts, FD9_FRAMEDIM, DIM(8, 2));
+    hif_w1(qts, FD9_CONTROL, FD9_COMPPACK);
+    hif_w1(qts, FD9_DYNAMIC, LINK_FETCHECO9);
+    hif_w1(qts, FD9_LAYERPROP0, SRCBUF_ENABLE | LP_YUV601F);
+    hif_w2(qts, FE9_BASEADDRESS0, (uint32_t)(SRC_GPA + 0x100), 0);
+    hif_w1(qts, FE9_SRCBUFATTR0, ATTR_SRC(8, 16));
+    hif_w1(qts, FE9_SRCBUFDIM0, DIM(4, 1));
+    hif_w1(qts, FE9_CCBITS0, CC(0, 8, 8, 0));       /* U, V */
+    hif_w1(qts, FE9_CCSHIFT0, CC(0, 0, 8, 0));
+    hif_w1(qts, FE9_FRAMEDIM, DIM(8, 2));
+    hif_w1(qts, FE9_RESAMPLING, RS(2, 2, 0));       /* half steps */
+    set_row_dst(qts, DST_GPA, 8, 32, CC_RGBA8888_BITS, CC_RGBA8888_SHIFT);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+    qtest_quit(qts);
+}
+
+/*
+ * RGBA8888 -> NV12: Y in plane 0, U and V interleaved in plane 1, filtered
+ * horizontally and averaged over row pairs. Rows 0..3 of g2d_ref's pattern,
+ * pixels 0..7.
+ */
+static void test_blit_yuv_nv12_dst(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t src[] = {
+        0x00, 0x00, 0xbb, 0x00, 0x04, 0x00, 0xf6, 0x04,
+        0x08, 0x00, 0x83, 0x08, 0x0c, 0x00, 0x1f, 0x0c,
+        0x10, 0x00, 0x83, 0x10, 0x14, 0x00, 0xb4, 0x14,
+        0x18, 0x00, 0x99, 0x18, 0x1c, 0x00, 0x75, 0x1c,
+        0x00, 0x05, 0x43, 0x00, 0x04, 0x05, 0x01, 0x04,
+        0x08, 0x05, 0xc2, 0x08, 0x0c, 0x05, 0x67, 0x0c,
+        0x10, 0x05, 0xd8, 0x10, 0x14, 0x05, 0x71, 0x14,
+        0x18, 0x05, 0x1d, 0x18, 0x1c, 0x05, 0xe8, 0x1c,
+        0x00, 0x0a, 0x24, 0x00, 0x04, 0x0a, 0xe4, 0x04,
+        0x08, 0x0a, 0xd9, 0x08, 0x0c, 0x0a, 0xd4, 0x0c,
+        0x10, 0x0a, 0x34, 0x10, 0x14, 0x0a, 0xc4, 0x14,
+        0x18, 0x0a, 0x6b, 0x18, 0x1c, 0x0a, 0x3a, 0x1c,
+        0x00, 0x0f, 0x2c, 0x00, 0x04, 0x0f, 0xe5, 0x04,
+        0x08, 0x0f, 0x1c, 0x08, 0x0c, 0x0f, 0x00, 0x0c,
+        0x10, 0x0f, 0xbb, 0x10, 0x14, 0x0f, 0xe7, 0x14,
+        0x18, 0x0f, 0x4a, 0x18, 0x1c, 0x0f, 0xef, 0x1c,
+    };
+    static const uint8_t want_y[] = {
+        0x15, 0x1d, 0x11, 0x07, 0x13, 0x1a, 0x18, 0x15,
+        0x0a, 0x04, 0x1b, 0x12, 0x20, 0x15, 0x0d, 0x26,
+        0x0a, 0x21, 0x21, 0x21, 0x10, 0x22, 0x19, 0x14,
+        0x0d, 0x24, 0x0e, 0x0c, 0x23, 0x29, 0x18, 0x2c,
+    };
+    static const uint8_t want_uv[] = {
+        0xbe, 0x75, 0xbf, 0x79, 0xc3, 0x7c, 0xba, 0x81,
+        0xa8, 0x74, 0xc3, 0x73, 0xbf, 0x78, 0xbc, 0x7c,
+    };
+    uint8_t got[0x100 + sizeof(want_uv)];
+
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    memset(got, 0xcd, sizeof(got));
+    qtest_memwrite(qts, DST_GPA, got, sizeof(got));
+    set_src(qts, SRC_GPA, 8, 4);
+    /* Plane 0: Y (R); plane 1: U (G), V (B) at half resolution both ways */
+    hif_w2(qts, STORE9_BASEADDR0, (uint32_t)DST_GPA, 0);
+    hif_w1(qts, STORE9_DSTATTR0, 7 | (0x2u << 20) | (8u << 24));
+    hif_w2(qts, STORE9_BASEADDR1, (uint32_t)(DST_GPA + 0x100), 0);
+    hif_w1(qts, STORE9_DSTATTR1, 7 | (0xc6u << 16) | (16u << 24));
+    hif_w1(qts, STORE9_DSTDIM, DIM(8, 4));
+    hif_w1(qts, STORE9_CCBITS, CC(8, 8, 8, 0));
+    hif_w1(qts, STORE9_CCSHIFT, CC(0, 0, 8, 0));    /* U then V: NV12 */
+    hif_w1(qts, STORE9_CONTROL, 0x00520000);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(want_y), want_y, sizeof(want_y));
+    g_assert_cmpmem(got + 0x100, sizeof(want_uv), want_uv, sizeof(want_uv));
+    qtest_quit(qts);
+}
+
+/*
+ * RGBA8888 -> YUYV: U on the even and V on the odd pixels, both filtered
+ * across the neighbours. Row 2 of g2d_ref's pattern, pixels 0..7.
+ */
+static void test_blit_yuv_packed_dst(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t src[] = {
+        0x00, 0x0a, 0x24, 0x00, 0x04, 0x0a, 0xe4, 0x04,
+        0x08, 0x0a, 0xd9, 0x08, 0x0c, 0x0a, 0xd4, 0x0c,
+        0x10, 0x0a, 0x34, 0x10, 0x14, 0x0a, 0xc4, 0x14,
+        0x18, 0x0a, 0x6b, 0x18, 0x1c, 0x0a, 0x3a, 0x1c,
+    };
+    static const uint8_t want[] = {
+        0x0a, 0xa7, 0x21, 0x76, 0x21, 0xe9, 0x21, 0x6e,
+        0x10, 0xba, 0x22, 0x79, 0x19, 0xb3, 0x14, 0x7e,
+    };
+    uint8_t got[sizeof(want)];
+
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    memset(got, 0xcd, sizeof(got));
+    qtest_memwrite(qts, DST_GPA, got, sizeof(got));
+    set_row_src(qts, SRC_GPA, 8, 32, CC_RGBA8888_BITS, CC_RGBA8888_SHIFT);
+    hif_w2(qts, STORE9_BASEADDR0, (uint32_t)DST_GPA, 0);
+    hif_w1(qts, STORE9_DSTATTR0, 15 | (0xeu << 20) | (16u << 24));
+    hif_w1(qts, STORE9_DSTDIM, DIM(8, 1));
+    hif_w1(qts, STORE9_CCBITS, CC(8, 8, 8, 0));
+    hif_w1(qts, STORE9_CCSHIFT, CC(0, 8, 8, 0));    /* Y U Y V: YUYV */
+    hif_w1(qts, STORE9_CONTROL, 0x00160000);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+    qtest_quit(qts);
+}
+
 static void fill_index(QTestState *qts)
 {
     uint32_t src[W * H];
@@ -787,5 +1007,9 @@ int main(int argc, char **argv)
     qtest_add_func("imx95/blit/fmt-rgb565-src", test_blit_fmt_rgb565_src);
     qtest_add_func("imx95/blit/fmt-rgb888-dst", test_blit_fmt_rgb888_dst);
     qtest_add_func("imx95/blit/fmt-x-src-blend", test_blit_fmt_x_src_blend);
+    qtest_add_func("imx95/blit/yuv-packed-src", test_blit_yuv_packed_src);
+    qtest_add_func("imx95/blit/yuv-nv12-src", test_blit_yuv_nv12_src);
+    qtest_add_func("imx95/blit/yuv-nv12-dst", test_blit_yuv_nv12_dst);
+    qtest_add_func("imx95/blit/yuv-packed-dst", test_blit_yuv_packed_dst);
     return g_test_run();
 }
