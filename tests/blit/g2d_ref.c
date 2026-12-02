@@ -271,6 +271,7 @@ enum kind { K_BLIT, K_CLEAR };
 #define F_CLIP    (1u << 2)     /* g2d_set_clipping(cl..cb) */
 #define F_CSC     (1u << 3)     /* g2d_set_csc_matrix(csc_swap) */
 #define F_DSTPAT  (1u << 4)     /* dst starts as an RGBA image, not 0xcd */
+#define F_BLUR    (1u << 5)     /* g2d_enable(G2D_BLUR) */
 
 struct tcase {
     const char *name;
@@ -397,6 +398,18 @@ static const struct tcase cases[] = {
     BL("csc_nv12_swap", G2D_NV12, G2D_RGBA8888, .flags = F_CSC, .csc = 1),
     BL("csc_nv12_identity", G2D_NV12, G2D_RGBA8888, .flags = F_CSC, .csc = 2),
     BL("csc_yuyv_swap", G2D_YUYV, G2D_RGBA8888, .flags = F_CSC, .csc = 1),
+
+    /* G2D_BLUR: accepted or not, and does it change the output */
+    BL("blur_copy", G2D_RGBA8888, G2D_RGBA8888, .flags = F_BLUR),
+    BL("blur_scale_up2x", G2D_RGBA8888, G2D_RGBA8888, .dw = 128, .dh = 96,
+       .flags = F_BLUR),
+    BL("blur_scale_down2x", G2D_RGBA8888, G2D_RGBA8888, .dw = 32, .dh = 24,
+       .flags = F_BLUR),
+    BLEND("blend_galpha_80_over", G2D_ONE, G2D_ONE_MINUS_SRC_ALPHA,
+          .flags = F_BLEND | F_DSTPAT | F_GALPHA, .ga = 0x80),
+    BL("blur_blend_ga", G2D_RGBA8888, G2D_RGBA8888,
+       .flags = F_BLEND | F_DSTPAT | F_GALPHA | F_BLUR,
+       .sfunc = G2D_ONE, .dfunc = G2D_ONE_MINUS_SRC_ALPHA, .ga = 0x80),
 };
 
 /* ---------------------------------------------------------------- runner */
@@ -465,7 +478,7 @@ static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
     void *h = NULL;
     size_t off[3], dsize;
     int dw = c->dw ? c->dw : SW, dh = c->dh ? c->dh : SH;
-    int rc = 0, blend_on = 0, ga_on = 0;
+    int rc = 0, blend_on = 0, ga_on = 0, blur_on = 0;
 
     if (c->kind == K_BLIT) {
         if (is_yuv(c->sfmt)) {
@@ -516,6 +529,10 @@ static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
     if (!rc && (c->flags & F_GALPHA) && !(rc = g2d_enable(h, G2D_GLOBAL_ALPHA))) {
         ga_on = 1;
     }
+    if (!rc && (c->flags & F_BLUR)) {
+        rc = g2d_enable(h, G2D_BLUR);
+        blur_on = !rc;
+    }
     if (!rc && (c->flags & F_CLIP)) {
         rc = g2d_set_clipping(h, c->cl, c->ct, c->cr, c->cb);
     }
@@ -527,6 +544,9 @@ static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
     }
     if (!rc) {
         rc = g2d_finish(h);
+    }
+    if (blur_on) {
+        g2d_disable(h, G2D_BLUR);
     }
     if (ga_on) {
         g2d_disable(h, G2D_GLOBAL_ALPHA);
@@ -570,6 +590,16 @@ int main(int argc, char **argv)
     }
     if (!g2d_query_feature(main_h, G2D_DST_YUV, &avail)) {
         fprintf(stderr, "feature G2D_DST_YUV: %d\n", avail);
+    }
+    {
+        int cap = -1;
+
+        g2d_query_cap(main_h, G2D_BLUR, &cap);
+        fprintf(stderr, "cap G2D_BLUR enabled before: %d\n", cap);
+        fprintf(stderr, "enable rc: %d\n", g2d_enable(main_h, G2D_BLUR));
+        g2d_query_cap(main_h, G2D_BLUR, &cap);
+        fprintf(stderr, "cap G2D_BLUR enabled after: %d\n", cap);
+        g2d_disable(main_h, G2D_BLUR);
     }
     sbuf = g2d_alloc(SRC_ALLOC, 1);
     dbuf = g2d_alloc(DST_ALLOC, 1);

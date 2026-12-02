@@ -40,12 +40,16 @@
  *    (FetchRot9)
  *    and RGBA<->YUV colour conversion (CSC). qtest coverage in
  *    tests/qtest/imx95-blit-test.c (fill/copy/blend/scale, integrity oracles).
- *    ROP9 raster ops (AND/OR/XOR of source with destination) are NOT modelled:
- *    the mainline dpu95-blit driver leaves ROP9 at passthrough (ROP9_CONTROL
- *    reset = 0 = passthrough, so a copy already represents it correctly), no
- *    in-tree consumer programs a raster op, and the ROP9_CONTROL op-code
- *    encoding is not in the driver headers (RM-only) - modelling it from a
- *    guessed layout would risk mis-handling the passthrough/copy path.
+ *    ROP9 is modelled as the neutral passthrough the RM defines for
+ *    CONTROL.Mode = 0 (reset): the primary input goes through unchanged. A
+ *    trace of every libg2d call the BSP samples make, and of the reference
+ *    suite, shows libg2d never writes ROP9_CONTROL or STATICCONTROL and only
+ *    clocks ROP9 into the pipeline (dynamic 0x01000006: primary input
+ *    selected, secondary and tertiary disabled), so raster operations and
+ *    the add / divide-by-two modes are not implemented; a blit that selects
+ *    them or a second input is logged as unimplemented. The G2D_BLUR
+ *    capability is accepted by libg2d but has no effect on the output of the
+ *    DPU back end, so nothing here models blur.
  *
  * The full 4 MiB MMIO is backed by a plain register store (read-back-what-was-
  * written) so the driver's many other writes (layerblend, extdst, etc.) are
@@ -1439,7 +1443,7 @@ static void blit_layer_px(BlitPix *px, uint32_t w, uint32_t prop,
             uint32_t m = ((a + (a >> 7)) * (k + (k >> 7)) + 128) >> 8;
 
             a = m - (m >> 7);
-            o->c[3] = MIN(1023, blit_factor8(a));
+            o->c[3] = a << 2;
         } else {
             o->c[3] = a << 2;
         }
@@ -2796,6 +2800,26 @@ static void imx95_blit_seq_complete(IMX95DPUState *s)
  * synchronizer was triggered (SINGLE mode) or is in AUTO mode, and the frame
  * completes when its data is in memory (8QM RM 15.7.3.4.3.2).
  */
+/* ROP9: only the neutral passthrough with a single input is modelled. */
+#define BLIT_ROP9_CONTROL        0x4000c
+#define BLIT_ROP9_CTRL_MODE      (1u << 0)   /* 0: neutral, 1: operation */
+#define BLIT_ROP9_DYNAMIC        0x41008
+#define BLIT_ROP9_SEC_TERT_SEL   0x003f3f00  /* sec [13:8], tert [21:16] */
+
+static void imx95_blit_check_rop9(IMX95DPUState *s)
+{
+    if (dpu_r(s, BLIT_ROP9_CONTROL) & BLIT_ROP9_CTRL_MODE) {
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: ROP9 operation mode 0x%x not "
+                      "modelled, passing the input through\n",
+                      dpu_r(s, BLIT_ROP9_CONTROL));
+    }
+    if (dpu_r(s, BLIT_ROP9_DYNAMIC) & BLIT_ROP9_SEC_TERT_SEL) {
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: ROP9 secondary / tertiary input "
+                      "(dynamic 0x%x) not modelled\n",
+                      dpu_r(s, BLIT_ROP9_DYNAMIC));
+    }
+}
+
 static void imx95_blit_start(IMX95DPUState *s)
 {
     bool reload = s->store9_sync_pending ||
@@ -2806,6 +2830,7 @@ static void imx95_blit_start(IMX95DPUState *s)
     if (reload) {
         imx95_blit_event_set(s, BLIT_EV_STORE9_SHDLOAD);
     }
+    imx95_blit_check_rop9(s);
     imx95_blit_run(s);
     imx95_blit_event_set(s, BLIT_EV_STORE9_FRAMECOMP);
 }

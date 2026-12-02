@@ -138,6 +138,7 @@
  * DYN CLKEN in [25:24].
  */
 #define BLEND9_DYN        0x71008
+#define ROP9_DYN          0x41008
 #define BLEND9_CONTROL    0x7000c
 #define BLEND9_REDFUNC    0x70018
 #define BLEND9_MODE1      0x70028
@@ -851,6 +852,79 @@ static void test_blit_premultiplied(void)
     qtest_quit(qts);
 }
 
+/*
+ * Global alpha with a SRC_OVER blend: the source alpha scaled by the constant
+ * enters the blend with its 8-bit value times four, not the 0..1024 blend
+ * factor (they differ from 128 up). Pixels and expected bytes are libg2d's
+ * (g2d_ref blend_galpha_80_over) on an i.MX 95 board, alpha 0xff scaled by
+ * 0x80 over destination alphas below 0xff.
+ */
+static void test_blit_global_alpha_over(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t src[] = {
+        0xfc, 0x05, 0x55, 0xff,  0xfc, 0x0a, 0x5c, 0xff,
+        0xfc, 0x0f, 0xa0, 0xff,  0xfc, 0x14, 0x2d, 0xff,
+    };
+    static const uint8_t dst[] = {
+        0x08, 0x7e, 0xba, 0xfd,  0x0a, 0x7e, 0xb7, 0xfa,
+        0x12, 0x7e, 0xb4, 0xf7,  0x15, 0x7e, 0xb1, 0xf5,
+    };
+    static const uint8_t want[] = {
+        0x83, 0x41, 0x87, 0xfe,  0x84, 0x43, 0x89, 0xfc,
+        0x88, 0x46, 0xaa, 0xfb,  0x89, 0x48, 0x6e, 0xfa,
+    };
+    uint8_t sbuf[W * H * BYTESPP], dbuf[W * H * BYTESPP], got[W * H * BYTESPP];
+    int i;
+
+    for (i = 0; i < (int)sizeof(sbuf); i++) {
+        sbuf[i] = src[i % sizeof(src)];
+        dbuf[i] = dst[i % sizeof(dst)];
+    }
+    qtest_memwrite(qts, SRC_GPA, sbuf, sizeof(sbuf));
+    qtest_memwrite(qts, DST_GPA, dbuf, sizeof(dbuf));
+
+    set_src(qts, SRC_GPA, W, H);
+    hif_w1(qts, FD9_CONSTCOLOR0, 0x00000080);
+    hif_w1(qts, FD9_LAYERPROP0, SRCBUF_ENABLE | LP_ALPHASRC | LP_ALPHACONST |
+                                LP_RGBALPHACONST);
+    hif_w1(qts, FR9_LAYERPROP0, SRCBUF_ENABLE | LP_ALPHASRC);
+    set_dst(qts, DST_GPA);
+    set_blend(qts, BLEND_FUNC(GL_ONE, GL_1_SRC_ALPHA));
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    for (i = 0; i < (int)sizeof(got); i += sizeof(want)) {
+        g_assert_cmpmem(got + i, sizeof(want), want, sizeof(want));
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * ROP9 clocked into the pipeline the way libg2d does (primary input selected,
+ * CONTROL left at its neutral reset value) passes the source through.
+ */
+static void test_blit_rop9_neutral(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    uint8_t src[W * H * BYTESPP], got[W * H * BYTESPP];
+    int i;
+
+    for (i = 0; i < (int)sizeof(src); i++) {
+        src[i] = (uint8_t)(i * 3 + 7);
+    }
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+
+    set_src(qts, SRC_GPA, W, H);
+    hif_w1(qts, ROP9_DYN, CLKEN_ON | 0x06);
+    set_dst(qts, DST_GPA);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), src, sizeof(src));
+    qtest_quit(qts);
+}
+
 /* Source pixel (x, y) holds the word y * W + x; check dst(x, y) == src(f). */
 /*
  * YUV tests. Inputs and expected bytes are from libg2d on an i.MX 95 board
@@ -1396,6 +1470,8 @@ int main(int argc, char **argv)
     qtest_add_func("imx95/blit/scale_down", test_blit_scale_down);
     qtest_add_func("imx95/blit/scale_mixed", test_blit_scale_mixed);
     qtest_add_func("imx95/blit/global-alpha", test_blit_global_alpha);
+    qtest_add_func("imx95/blit/global-alpha-over", test_blit_global_alpha_over);
+    qtest_add_func("imx95/blit/rop9-neutral", test_blit_rop9_neutral);
     qtest_add_func("imx95/blit/premultiplied", test_blit_premultiplied);
     qtest_add_func("imx95/blit/mirror", test_blit_mirror);
     qtest_add_func("imx95/blit/rotate", test_blit_rotate);
