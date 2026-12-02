@@ -363,8 +363,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 /* Store9 — blit destination (sub-block 0xe0000) + the trigger */
 #define BLIT_STORE9_BASEADDRESS0    0xe0020
 #define BLIT_STORE9_BASEADDRESSMSB0 0xe0024
-#define BLIT_STORE9_DSTBUFATTR0     0xe0030   /* [15:0] stride-1; [21:16] b/px */
+#define BLIT_STORE9_DSTBUFATTR0     0xe0030   /* [15:0] stride-1; [31:24] bpp */
 #define BLIT_STORE9_DSTBUFDIM       0xe0054   /* [13:0] w-1; [29:16] h-1 */
+#define BLIT_STORE9_CCBITS          0xe005c   /* component widths */
+#define BLIT_STORE9_CCSHIFT         0xe0060   /* component bit positions */
 /*
  * PIXENGCFG_STORE9_TRIGGER: SYNC_TRIGGER [0] starts the blit; libg2d writes
  * TRIGGER_SEQUENCE_COMPLETE [4] after it (and in command lists that hold no
@@ -402,6 +404,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_LP_RGBALPHASRC      (1u << 12)
 #define BLIT_LP_RGBALPHACONST    (1u << 13)
 #define BLIT_LP_ALPHA_MASK       0xff00u
+#define BLIT_LP_YUVCONV          (3u << 17)  /* YUV conversion mode */
 #define BLIT_ATTR_STRIDE(v)      (((v) & 0xffff) + 1)        /* bytes (n-1) */
 /*
  * BITSPERPIXEL lives at different bit positions in the two units: the
@@ -1021,6 +1024,158 @@ static uint32_t blit_scale10(uint32_t x, uint32_t f)
 }
 
 /*
+ * Buffer pixel formats. Each fetch unit and Store9 describe their buffer with
+ * the bits per pixel (a multiple of 8, at most 32), COLORCOMPONENTBITS (the
+ * width of each component) and COLORCOMPONENTSHIFT (its bit position in the
+ * pixel, a little-endian word of bpp / 8 bytes). In both registers one byte
+ * holds each component: red in [31:24], green [23:16], blue [15:8] and alpha
+ * [7:0]. libg2d programs for example 8/8/8/8 at 24/16/8/0 for RGBA8888 (bytes
+ * R, G, B, A) and 5/6/5/0 at 11/5/0/0 for RGB565. A width of 0 marks an absent
+ * component: the fetch side reads an absent alpha as opaque and absent colour
+ * as 0, the store side writes absent components as 0 (the X byte of an
+ * XRGB8888 buffer becomes 0). Component widths below 10 bits are widened by
+ * bit replication (0 -> 0, maximum -> maximum, alpha to 8 bits) and a store
+ * keeps the top bits of the 10-bit value. This was confirmed against the
+ * output of i.MX 95 silicon for the 8, 16 and 24 bits-per-pixel RGB formats.
+ */
+typedef struct BlitFmt {
+    uint8_t bpp;
+    uint8_t bits[4];    /* R, G, B, A widths */
+    uint8_t shift[4];   /* R, G, B, A bit positions */
+} BlitFmt;
+
+/* Decode a format; false if the registers do not describe an RGB layout. */
+static bool blit_fmt_decode(BlitFmt *f, uint32_t bpp, uint32_t bits,
+                            uint32_t shift)
+{
+    uint32_t total = 0;
+
+    if (!bits && bpp == 32) {
+        /* Never programmed: the RGBA8888 layout libg2d uses */
+        bits = 0x08080808;
+        shift = 0x00081018;
+    }
+    if (bpp < 8 || bpp > 32 || bpp % 8) {
+        return false;
+    }
+    f->bpp = bpp;
+    for (int c = 0; c < 4; c++) {
+        uint32_t sh = 24 - 8 * c;
+
+        f->bits[c] = (bits >> sh) & 0x1f;
+        f->shift[c] = (shift >> sh) & 0x1f;
+        if (f->bits[c] > 10 ||
+            (f->bits[c] && f->shift[c] + f->bits[c] > bpp)) {
+            return false;
+        }
+        total += f->bits[c];
+    }
+    /* A YUV layout (e.g. YUYV) has more component bits than the pixel */
+    return total && total <= bpp;
+}
+
+/* Widen the @w-bit value @v to @n bits by bit replication. */
+static uint32_t blit_replicate(uint32_t v, uint32_t w, uint32_t n)
+{
+    uint32_t r = 0;
+    int sh = n;
+
+    if (w > n) {
+        v >>= w - n;
+        w = n;
+    }
+    while (sh > 0) {
+        sh -= w;
+        r |= sh >= 0 ? v << sh : v >> -sh;
+    }
+    return r;
+}
+
+static uint32_t blit_ld_px(const uint8_t *p, uint32_t n)
+{
+    uint32_t v = 0;
+
+    while (n--) {
+        v = (v << 8) | p[n];
+    }
+    return v;
+}
+
+static void blit_st_px(uint8_t *p, uint32_t n, uint32_t v)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        p[i] = v >> (8 * i);
+    }
+}
+
+/* A pixel value of format @f as a 10-bit pixel. */
+static void blit_unpack_px(const BlitFmt *f, uint32_t v, BlitPix *o)
+{
+    uint32_t a = 255;
+
+    for (int c = 0; c < 3; c++) {
+        uint32_t w = f->bits[c];
+
+        o->c[c] = w ? blit_replicate((v >> f->shift[c]) & ((1u << w) - 1),
+                                     w, 10) : 0;
+    }
+    if (f->bits[3]) {
+        a = blit_replicate((v >> f->shift[3]) & ((1u << f->bits[3]) - 1),
+                           f->bits[3], 8);
+    }
+    o->c[3] = a << 2;
+    o->f = blit_factor8(a);
+    o->a = a;
+}
+
+/* A row of @w pixels of format @f in @raw to 10-bit pixels. */
+static void blit_unpack_row(const BlitFmt *f, const uint8_t *raw,
+                            BlitPix *out, uint32_t w)
+{
+    uint32_t n = f->bpp / 8;
+
+    for (uint32_t x = 0; x < w; x++) {
+        blit_unpack_px(f, blit_ld_px(raw + x * n, n), out + x);
+    }
+}
+
+/* 10-bit pixels (colour c[0..2], alpha a) to a row of format @f in @raw. */
+static void blit_pack_row(const BlitFmt *f, const BlitPix *px, uint8_t *raw,
+                          uint32_t w)
+{
+    uint32_t n = f->bpp / 8;
+
+    for (uint32_t x = 0; x < w; x++) {
+        uint32_t v = 0;
+
+        for (int c = 0; c < 3; c++) {
+            if (f->bits[c]) {
+                v |= (uint32_t)(px[x].c[c] >> (10 - f->bits[c])) << f->shift[c];
+            }
+        }
+        if (f->bits[3]) {
+            uint32_t a = px[x].a;
+
+            a = f->bits[3] <= 8 ? a >> (8 - f->bits[3])
+                                : a << (f->bits[3] - 8);
+            v |= a << f->shift[3];
+        }
+        blit_st_px(raw + x * n, n, v);
+    }
+}
+
+/* An 8-bit R, G, B, A colour as a 10-bit pixel. */
+static void blit_px_from8(BlitPix *o, const uint8_t *rgba)
+{
+    for (int c = 0; c < 3; c++) {
+        o->c[c] = blit_expand10(rgba[c]);
+    }
+    o->c[3] = rgba[3] << 2;
+    o->f = blit_factor8(rgba[3]);
+    o->a = rgba[3];
+}
+
+/*
  * Blend factor for channel @c (0..2 = R,G,B, 3 = A) on the 0..1024 scale.
  * @cc is the constant colour as bytes R,G,B,A.
  */
@@ -1064,8 +1219,11 @@ static uint32_t blit_blend_factor(uint32_t f, int c, const BlitPix *sp,
     }
 }
 
-/* One channel of a BlitBlend9 blend, back to 8 bits. */
-static uint8_t blit_blend_channel(uint32_t func, uint32_t mode, int c,
+/*
+ * One channel of a BlitBlend9 blend: a 10-bit colour, or for the alpha channel
+ * (c == 3) an 8-bit value.
+ */
+static uint32_t blit_blend_channel(uint32_t func, uint32_t mode, int c,
                                   const BlitPix *sp, const BlitPix *dp,
                                   const uint8_t *cc)
 {
@@ -1100,7 +1258,7 @@ static uint8_t blit_blend_channel(uint32_t func, uint32_t mode, int c,
         break;
     }
     v = MIN(v, 1023);
-    return c == 3 ? MIN(255, (v + 2) >> 2) : v >> 2;
+    return c == 3 ? MIN(255, (v + 2) >> 2) : v;
 }
 
 /*
@@ -1108,33 +1266,25 @@ static uint8_t blit_blend_channel(uint32_t func, uint32_t mode, int c,
  * is smaller than the source and destination buffers (see BLIT_FD9_FRAMEDIM).
  */
 /*
- * Apply a fetch unit's LAYERPROPERTY alpha controls to a row of @w RGBA8888
- * pixels (bytes R,G,B,A), producing 10-bit pixels. @color is the unit's
- * CONSTANTCOLOR0, alpha in [7:0]. RGBALPHASRC premultiplies the colour by
- * the pixel's alpha, RGBALPHACONST scales it by the constant, ALPHACONST
- * scales the alpha by the constant (ALPHASRC selects the pixel's alpha
- * instead of opaque as its input). A LAYERPROPERTY with no alpha control
- * set at all passes the pixels through unchanged.
+ * Apply a fetch unit's LAYERPROPERTY alpha controls to a row of @w unpacked
+ * pixels. @color is the unit's CONSTANTCOLOR0, alpha in [7:0]. RGBALPHASRC
+ * premultiplies the colour by the pixel's alpha, RGBALPHACONST scales it by
+ * the constant, ALPHACONST scales the alpha by the constant (ALPHASRC selects
+ * the pixel's alpha instead of opaque as its input). A LAYERPROPERTY with no
+ * alpha control set at all passes the pixels through unchanged.
  */
-static void blit_layer_px(const uint8_t *row, BlitPix *out, uint32_t w,
-                          uint32_t prop, uint32_t color)
+static void blit_layer_px(BlitPix *px, uint32_t w, uint32_t prop,
+                          uint32_t color)
 {
     uint32_t k = color & 0xff;
 
+    if (!(prop & BLIT_LP_ALPHA_MASK)) {
+        return;
+    }
     for (uint32_t x = 0; x < w; x++) {
-        const uint8_t *p = row + x * 4;
-        BlitPix *o = out + x;
-        uint32_t f = blit_factor8(p[3]);
+        BlitPix *o = px + x;
+        uint32_t f = o->f;
 
-        for (int c = 0; c < 3; c++) {
-            o->c[c] = blit_expand10(p[c]);
-        }
-        o->c[3] = p[3] << 2;
-        o->f = f;
-        o->a = p[3];
-        if (!(prop & BLIT_LP_ALPHA_MASK)) {
-            continue;
-        }
         for (int c = 0; c < 3; c++) {
             if (prop & BLIT_LP_RGBALPHASRC) {
                 o->c[c] = blit_scale10(o->c[c], f);
@@ -1143,7 +1293,7 @@ static void blit_layer_px(const uint8_t *row, BlitPix *out, uint32_t w,
                 o->c[c] = blit_scale10(o->c[c], blit_factor8(k));
             }
         }
-        uint32_t a = (prop & BLIT_LP_ALPHASRC) ? p[3] : 255;
+        uint32_t a = (prop & BLIT_LP_ALPHASRC) ? o->a : 255;
 
         if (prop & BLIT_LP_ALPHACONST) {
             /* Scale on the 0..256 range, then back to 8 bits for the factor */
@@ -1156,25 +1306,6 @@ static void blit_layer_px(const uint8_t *row, BlitPix *out, uint32_t w,
         }
         o->f = blit_factor8(a);
         o->a = a;
-    }
-}
-
-/* Same, back to a row of RGBA8888 bytes (copy and rotate paths). */
-static void blit_layer_alpha(uint8_t *row, uint32_t w, uint32_t prop,
-                             uint32_t color)
-{
-    g_autofree BlitPix *px = NULL;
-
-    if (!(prop & BLIT_LP_ALPHA_MASK)) {
-        return;
-    }
-    px = g_new(BlitPix, w);
-    blit_layer_px(row, px, w, prop, color);
-    for (uint32_t x = 0; x < w; x++) {
-        for (int c = 0; c < 3; c++) {
-            row[x * 4 + c] = px[x].c[c] >> 2;
-        }
-        row[x * 4 + 3] = px[x].a;
     }
 }
 
@@ -1197,6 +1328,8 @@ static void imx95_blit_frame_size(IMX95DPUState *s, uint32_t *w, uint32_t *h)
 #define BLIT_FU_BASEADDRESSMSB0  0x24
 #define BLIT_FU_SRCBUFATTR0      0x30
 #define BLIT_FU_SRCBUFDIM0       0x34
+#define BLIT_FU_CCBITS0          0x38   /* COLORCOMPONENTBITS0 */
+#define BLIT_FU_CCSHIFT0         0x3c   /* COLORCOMPONENTSHIFT0 */
 #define BLIT_FU_LAYEROFFSET0     0x40   /* X [14:0], Y [30:16], signed */
 #define BLIT_FU_CONSTANTCOLOR0   0x4c
 #define BLIT_FU_LAYERPROPERTY0   0x50
@@ -1217,14 +1350,32 @@ static void imx95_blit_frame_size(IMX95DPUState *s, uint32_t *w, uint32_t *h)
 #define BLIT_RS_DELTA(v, sh)     (sextract32((v), (sh), 6) ?: 4)
 #define BLIT_RS_SWAP             (1u << 24)
 
+/* Format of a blit fetch unit's source buffer. */
+static bool imx95_blit_fu_format(IMX95DPUState *s, hwaddr fu, BlitFmt *f)
+{
+    return blit_fmt_decode(f,
+                           BLIT_FETCH_BPP(dpu_r(s, fu + BLIT_FU_SRCBUFATTR0)),
+                           dpu_r(s, fu + BLIT_FU_CCBITS0),
+                           dpu_r(s, fu + BLIT_FU_CCSHIFT0));
+}
+
+/* Format of the Store9 destination buffer, @bpp being its bits per pixel. */
+static bool imx95_blit_store_format(IMX95DPUState *s, uint32_t bpp,
+                                    BlitFmt *f)
+{
+    return blit_fmt_decode(f, bpp, dpu_r(s, BLIT_STORE9_CCBITS),
+                           dpu_r(s, BLIT_STORE9_CCSHIFT));
+}
+
 /*
- * Fetch frame line @fy (@fw RGBA8888 pixels) from a blit fetch unit, applying
- * its FRAMERESAMPLING / LAYEROFFSET mirror and rotation and its LAYERPROPERTY
- * alpha controls. Pixels that land outside the source buffer take the
- * unit's constant colour.
+ * Fetch frame line @fy (@fw pixels of format @f) from a blit fetch unit into
+ * @px, applying its FRAMERESAMPLING / LAYEROFFSET mirror and rotation but not
+ * its alpha controls. Pixels that land outside the source buffer take the
+ * unit's constant colour. @raw is scratch space for @fw * 4 bytes.
  */
-static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu, uint32_t fy,
-                                 uint8_t *row, uint32_t fw)
+static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu,
+                                 const BlitFmt *f, uint32_t fy,
+                                 BlitPix *px, uint8_t *raw, uint32_t fw)
 {
     uint64_t base = dpu_r(s, fu + BLIT_FU_BASEADDRESS0) |
                     ((uint64_t)dpu_r(s, fu + BLIT_FU_BASEADDRESSMSB0) << 32);
@@ -1237,10 +1388,12 @@ static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu, uint32_t fy,
     int32_t lox = sextract32(lo, 0, 15), loy = sextract32(lo, 16, 15);
     int32_t bw = BLIT_DIM_W(dim), bh = BLIT_DIM_H(dim);
     uint8_t cpix[4] = { color >> 24, color >> 16, color >> 8, color };
+    uint32_t n = f->bpp / 8;
 
     if (dx == 4 && dy == 4 && !(rs & BLIT_RS_SWAP) && lo == 0) {
-        cpu_physical_memory_read(base + (uint64_t)fy * stride, row,
-                                 (size_t)fw * 4);
+        cpu_physical_memory_read(base + (uint64_t)fy * stride, raw,
+                                 (size_t)fw * n);
+        blit_unpack_row(f, raw, px, fw);
     } else {
         for (uint32_t fx = 0; fx < fw; fx++) {
             int32_t sx, sy;
@@ -1255,30 +1408,36 @@ static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu, uint32_t fy,
             sx -= lox;
             sy -= loy;
             if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) {
-                memcpy(row + fx * 4, cpix, 4);
+                blit_px_from8(px + fx, cpix);
             } else {
-                cpu_physical_memory_read(base + (uint64_t)sy * stride + sx * 4,
-                                         row + fx * 4, 4);
+                uint8_t one[4];
+
+                cpu_physical_memory_read(base + (uint64_t)sy * stride +
+                                         (uint64_t)sx * n, one, n);
+                blit_unpack_px(f, blit_ld_px(one, n), px + fx);
             }
         }
     }
-    dma_account("dpu", "blit", false, (size_t)fw * 4);
+    dma_account("dpu", "blit", false, (size_t)fw * n);
 }
 
-static void imx95_blit_fetch_line(IMX95DPUState *s, hwaddr fu, uint32_t fy,
-                                  uint8_t *row, uint32_t fw)
+/* Same, with the unit's LAYERPROPERTY alpha controls applied. */
+static void imx95_blit_fetch_line(IMX95DPUState *s, hwaddr fu,
+                                  const BlitFmt *f, uint32_t fy,
+                                  BlitPix *px, uint8_t *raw, uint32_t fw)
 {
-    imx95_blit_fetch_raw(s, fu, fy, row, fw);
-    blit_layer_alpha(row, fw, dpu_r(s, fu + BLIT_FU_LAYERPROPERTY0),
-                     dpu_r(s, fu + BLIT_FU_CONSTANTCOLOR0));
+    imx95_blit_fetch_raw(s, fu, f, fy, px, raw, fw);
+    blit_layer_px(px, fw, dpu_r(s, fu + BLIT_FU_LAYERPROPERTY0),
+                  dpu_r(s, fu + BLIT_FU_CONSTANTCOLOR0));
 }
 
 /*
  * FetchRot9 path (Store9 fed by FetchRot9): one rotated strip per trigger.
  * FetchRot9's frame (FRAMEDIMENSIONS) is fetched line by line through its
- * resampling and written to the Store9 base. 32bpp only.
+ * resampling and written to the Store9 base. Any RGB source and destination
+ * format works; a YUV source is not modelled.
  */
-static void imx95_blit_rotate(IMX95DPUState *s)
+static void imx95_blit_rotate(IMX95DPUState *s, uint32_t dbpp)
 {
     uint32_t fdim = dpu_r(s, BLIT_FU_FR9 + BLIT_FU_FRAMEDIM);
     uint32_t dattr = dpu_r(s, BLIT_STORE9_DSTBUFATTR0);
@@ -1286,18 +1445,31 @@ static void imx95_blit_rotate(IMX95DPUState *s)
                      ((uint64_t)dpu_r(s, BLIT_STORE9_BASEADDRESSMSB0) << 32);
     uint32_t dstride = BLIT_ATTR_STRIDE(dattr);
     uint32_t fw = BLIT_DIM_W(fdim), fh = BLIT_DIM_H(fdim);
-    g_autofree uint8_t *row = NULL;
+    g_autofree uint8_t *raw = NULL;
+    g_autofree BlitPix *px = NULL;
+    BlitFmt sf, df;
 
-    if (dpu_r(s, BLIT_FR9_BASEADDRESS0) == 0 || dbase == 0 ||
-        BLIT_FETCH_BPP(dpu_r(s, BLIT_FR9_SRCBUFATTR0)) != 32) {
+    if (dpu_r(s, BLIT_FR9_BASEADDRESS0) == 0 || dbase == 0) {
         return;
     }
-    row = g_malloc((size_t)fw * 4);
+    if (!imx95_blit_fu_format(s, BLIT_FU_FR9, &sf) ||
+        !imx95_blit_store_format(s, dbpp, &df) ||
+        (dpu_r(s, BLIT_FR9_LAYERPROPERTY0) & BLIT_LP_YUVCONV)) {
+        if (s->trace) {
+            qemu_log("imx95-dpu: blit FetchRot9 convert (src %ubpp -> dst "
+                     "%ubpp) not modelled — skipped\n",
+                     BLIT_FETCH_BPP(dpu_r(s, BLIT_FR9_SRCBUFATTR0)), dbpp);
+        }
+        return;
+    }
+    raw = g_malloc((size_t)fw * 4);
+    px = g_new(BlitPix, fw);
     for (uint32_t y = 0; y < fh; y++) {
-        imx95_blit_fetch_line(s, BLIT_FU_FR9, y, row, fw);
-        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, row,
-                                  (size_t)fw * 4);
-        dma_account("dpu", "blit", true, (size_t)fw * 4);
+        imx95_blit_fetch_line(s, BLIT_FU_FR9, &sf, y, px, raw, fw);
+        blit_pack_row(&df, px, raw, fw);
+        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, raw,
+                                  (size_t)fw * (df.bpp / 8));
+        dma_account("dpu", "blit", true, (size_t)fw * (df.bpp / 8));
     }
     if (s->trace) {
         qemu_log("imx95-dpu: blit ROTATE strip %ux%u resampling=0x%08x "
@@ -1461,9 +1633,19 @@ static bool imx95_blit_convert(IMX95DPUState *s)
     uint32_t sbpp = BLIT_FETCH_BPP(sattr);
     uint32_t dbpp = BLIT_STORE_BPP(dattr) ? BLIT_STORE_BPP(dattr) : 32;
     uint32_t w, h;
+    BlitFmt df;
 
     imx95_blit_frame_size(s, &w, &h);
     if (sbase == 0 || dbase == 0 || w < 2 || h == 0) {
+        return false;
+    }
+    /*
+     * Only a YUV source (conversion mode set) or a destination whose layout
+     * is no RGB format (YUYV) or that has one byte per pixel (NV12 luma) is a
+     * colour conversion; RGB to RGB formats take the generic path.
+     */
+    if (!(dpu_r(s, BLIT_FD9_LAYERPROPERTY0) & BLIT_LP_YUVCONV) &&
+        dbpp != 8 && imx95_blit_store_format(s, dbpp, &df)) {
         return false;
     }
     if (sbpp == 32 && dbpp == 16) {                  /* RGBA8888 -> YUYV */
@@ -1517,9 +1699,14 @@ static void imx95_blit_run(IMX95DPUState *s)
     uint32_t sstride = BLIT_ATTR_STRIDE(sattr);
     bool copy = (sprop & BLIT_SRCBUF_ENABLE) && sbase != 0;
     /* BlitBlend9 clocked into the pipeline and not neutral => blend. */
-    bool blend = copy && dbpp == 32 &&
+    bool blend = copy &&
         BLIT_BLEND9_CLKEN(dpu_r(s, BLIT_PIXENGCFG_BLEND9_DYN)) != 0 &&
         (dpu_r(s, BLIT_BLEND9_CONTROL) & BLIT_BLEND9_MODE_BLEND);
+    BlitFmt sfmt, dfmt;
+    bool dfmt_ok = imx95_blit_store_format(s, dbpp, &dfmt);
+    /* Both buffers are RGB formats the generic pixel path handles */
+    bool rgb = copy && dfmt_ok && !(sprop & BLIT_LP_YUVCONV) &&
+        imx95_blit_fu_format(s, BLIT_FU_FD9, &sfmt);
 
     imx95_blit_frame_size(s, &w, &h);
 
@@ -1539,12 +1726,7 @@ static void imx95_blit_run(IMX95DPUState *s)
      */
     if (store_src == BLIT_STORE9_SRC_FETCHROT9 &&
         (dpu_r(s, BLIT_FR9_LAYERPROPERTY0) & BLIT_SRCBUF_ENABLE)) {
-        if (BLIT_FETCH_BPP(dpu_r(s, BLIT_FR9_SRCBUFATTR0)) == dbpp) {
-            imx95_blit_rotate(s);
-        } else if (s->trace) {
-            qemu_log("imx95-dpu: blit FetchRot9 convert (src!=dst fmt) not "
-                     "modelled — skipped\n");
-        }
+        imx95_blit_rotate(s, dbpp);
         return;
     }
     /*
@@ -1581,7 +1763,7 @@ static void imx95_blit_run(IMX95DPUState *s)
         }
         scale = sw != w || sh != h;
 
-        if (BLIT_FETCH_BPP(sattr) != dbpp) {
+        if (!rgb && BLIT_FETCH_BPP(sattr) != dbpp) {
             if (s->trace) {
                 qemu_log("imx95-dpu: blit format-convert (src %ubpp -> dst "
                          "%ubpp) not modelled — skipped\n",
@@ -1595,7 +1777,7 @@ static void imx95_blit_run(IMX95DPUState *s)
              * source rect to the destination rect. Nearest-neighbour resample
              * (the HW uses a bilinear filter; this matches in flat regions).
              */
-            if (!scaler_on || dbpp != 32) {
+            if (!scaler_on || !rgb) {
                 if (s->trace) {
                     qemu_log("imx95-dpu: blit unsupported transform "
                              "(src %ux%u -> dst %ux%u, scaler %s)\n",
@@ -1603,20 +1785,25 @@ static void imx95_blit_run(IMX95DPUState *s)
                 }
                 return;
             }
-            g_autofree uint8_t *srow = g_malloc((size_t)sw * 4);
-            g_autofree uint8_t *drow = g_malloc((size_t)w * 4);
+            g_autofree uint8_t *raw = g_malloc((size_t)MAX(sw, w) * 4);
+            g_autofree BlitPix *spx = g_new(BlitPix, sw);
+            g_autofree BlitPix *opx = g_new(BlitPix, w);
+            uint32_t sn = sfmt.bpp / 8, dn = dfmt.bpp / 8;
+
             for (uint32_t y = 0; y < h; y++) {
                 uint32_t sy = (uint32_t)((uint64_t)y * sh / h);
-                cpu_physical_memory_read(sbase + (uint64_t)sy * sstride, srow,
-                                         (size_t)sw * 4);
-                dma_account("dpu", "blit", false, (size_t)sw * 4);
+
+                cpu_physical_memory_read(sbase + (uint64_t)sy * sstride, raw,
+                                         (size_t)sw * sn);
+                dma_account("dpu", "blit", false, (size_t)sw * sn);
+                blit_unpack_row(&sfmt, raw, spx, sw);
                 for (uint32_t x = 0; x < w; x++) {
-                    uint32_t sx = (uint32_t)((uint64_t)x * sw / w);
-                    memcpy(drow + x * 4, srow + sx * 4, 4);
+                    opx[x] = spx[(uint32_t)((uint64_t)x * sw / w)];
                 }
-                cpu_physical_memory_write(dbase + (uint64_t)y * dstride, drow,
-                                          (size_t)w * 4);
-                dma_account("dpu", "blit", true, (size_t)w * 4);
+                blit_pack_row(&dfmt, opx, raw, w);
+                cpu_physical_memory_write(dbase + (uint64_t)y * dstride, raw,
+                                          (size_t)w * dn);
+                dma_account("dpu", "blit", true, (size_t)w * dn);
             }
             if (s->trace) {
                 qemu_log("imx95-dpu: blit SCALE %ux%u -> %ux%u src=0x%" PRIx64
@@ -1626,21 +1813,33 @@ static void imx95_blit_run(IMX95DPUState *s)
         }
         if (blend) {
             /*
-             * Blend of the source with the destination's current contents
-             * (RGBA8888, byte order R,G,B,A), per channel: CLEAR (both
-             * factors ZERO) -> 0; SRC (ONE/ZERO) is a copy; DST (ZERO/ONE)
-             * keeps the destination; SRC_OVER blends by source alpha.
+             * Blend of the source with the destination's current contents,
+             * per channel: CLEAR (both factors ZERO) -> 0; SRC (ONE/ZERO) is
+             * a copy; DST (ZERO/ONE) keeps the destination; SRC_OVER blends
+             * by source alpha. Both sides are unpacked to 10-bit pixels
+             * (an absent alpha reads as opaque) and the result is packed in
+             * the destination format.
              */
             uint32_t func[4], mode[4];
             uint32_t m1 = dpu_r(s, BLIT_BLEND9_BLENDMODE1);
             uint32_t m2 = dpu_r(s, BLIT_BLEND9_BLENDMODE2);
             uint32_t ccv = dpu_r(s, BLIT_BLEND9_CONSTCOLOR);
             uint8_t cc[4] = { ccv >> 24, ccv >> 16, ccv >> 8, ccv };
-            g_autofree uint8_t *srow = g_malloc(w * 4);
-            g_autofree uint8_t *drow = g_malloc(w * 4);
-            g_autofree BlitPix *spx = g_new(BlitPix, w);
-            g_autofree BlitPix *dpx = g_new(BlitPix, w);
+            g_autofree uint8_t *raw = NULL;
+            g_autofree BlitPix *spx = NULL;
+            g_autofree BlitPix *dpx = NULL;
+            uint32_t dn = dfmt.bpp / 8;
 
+            if (!rgb) {
+                if (s->trace) {
+                    qemu_log("imx95-dpu: blit blend of a non-RGB format "
+                             "not modelled — skipped\n");
+                }
+                return;
+            }
+            raw = g_malloc((size_t)w * 4);
+            spx = g_new(BlitPix, w);
+            dpx = g_new(BlitPix, w);
             for (int c = 0; c < 4; c++) {
                 func[c] = dpu_r(s, BLIT_BLEND9_REDFUNC + 4 * c);
             }
@@ -1655,26 +1854,28 @@ static void imx95_blit_run(IMX95DPUState *s)
                  * Store9 writes (libg2d points FetchRot9 at the same pixels)
                  * with FetchRot9's alpha controls.
                  */
-                imx95_blit_fetch_raw(s, BLIT_FU_FD9, y, srow, w);
-                blit_layer_px(srow, spx, w,
-                              dpu_r(s, BLIT_FU_FD9 + BLIT_FU_LAYERPROPERTY0),
-                              dpu_r(s, BLIT_FU_FD9 + BLIT_FU_CONSTANTCOLOR0));
-                cpu_physical_memory_read(dbase + (uint64_t)y * dstride, drow,
-                                         w * 4);
-                dma_account("dpu", "blit", false, w * 4);
-                blit_layer_px(drow, dpx, w,
-                              dpu_r(s, BLIT_FR9_LAYERPROPERTY0),
+                imx95_blit_fetch_line(s, BLIT_FU_FD9, &sfmt, y, spx, raw, w);
+                cpu_physical_memory_read(dbase + (uint64_t)y * dstride, raw,
+                                         (size_t)w * dn);
+                dma_account("dpu", "blit", false, (size_t)w * dn);
+                blit_unpack_row(&dfmt, raw, dpx, w);
+                blit_layer_px(dpx, w, dpu_r(s, BLIT_FR9_LAYERPROPERTY0),
                               dpu_r(s, BLIT_FR9_CONSTANTCOLOR0));
                 for (uint32_t x = 0; x < w; x++) {
-                    for (int c = 0; c < 4; c++) {
-                        drow[x * 4 + c] =
-                            blit_blend_channel(func[c], mode[c], c,
-                                               &spx[x], &dpx[x], cc);
+                    BlitPix o = { };
+
+                    for (int c = 0; c < 3; c++) {
+                        o.c[c] = blit_blend_channel(func[c], mode[c], c,
+                                                    &spx[x], &dpx[x], cc);
                     }
+                    o.a = blit_blend_channel(func[3], mode[3], 3,
+                                             &spx[x], &dpx[x], cc);
+                    spx[x] = o;
                 }
-                cpu_physical_memory_write(dbase + (uint64_t)y * dstride, drow,
-                                          w * 4);
-                dma_account("dpu", "blit", true, w * 4);
+                blit_pack_row(&dfmt, spx, raw, w);
+                cpu_physical_memory_write(dbase + (uint64_t)y * dstride, raw,
+                                          (size_t)w * dn);
+                dma_account("dpu", "blit", true, (size_t)w * dn);
             }
             if (s->trace) {
                 qemu_log("imx95-dpu: blit BLEND %ux%u rgb=0x%08x a=0x%08x "
@@ -1683,12 +1884,16 @@ static void imx95_blit_run(IMX95DPUState *s)
             }
             return;
         }
-        g_autofree uint8_t *row = g_malloc(w * dbytes);
+        g_autofree uint8_t *row = g_malloc((size_t)w * 4);
+        g_autofree BlitPix *px = rgb ? g_new(BlitPix, w) : NULL;
+
         for (uint32_t y = 0; y < h; y++) {
-            if (dbytes == 4) {
-                /* RGBA8888: honour mirroring and the alpha controls */
-                imx95_blit_fetch_line(s, BLIT_FU_FD9, y, row, w);
+            if (rgb) {
+                /* Any RGB format pair: honour mirroring and alpha controls */
+                imx95_blit_fetch_line(s, BLIT_FU_FD9, &sfmt, y, px, row, w);
+                blit_pack_row(&dfmt, px, row, w);
             } else {
+                /* Same-size non-RGB buffers (YUV, planes): raw copy */
                 cpu_physical_memory_read(sbase + (uint64_t)y * sstride, row,
                                          w * dbytes);
                 dma_account("dpu", "blit", false, w * dbytes);
@@ -1706,15 +1911,22 @@ static void imx95_blit_run(IMX95DPUState *s)
          * CONSTANTCOLOR0 is R[31:24] G[23:16] B[15:8] A[7:0]; Store9 writes
          * RGBA8888 as bytes R,G,B,A (g2d_clear's 0xffeeddcc arrives as
          * 0xccddeeff). libg2d clears an RGBA8888 buffer as half as many 64bpp
-         * pixels, each holding two copies of the colour. Other destination
-         * formats keep the register's little-endian low bytes.
+         * pixels, each holding two copies of the colour. A fill of a 16, 24
+         * or 32 bits-per-pixel RGB destination format packs the colour with
+         * the Store9 component layout; other formats keep the register's
+         * little-endian low bytes.
          */
         uint32_t color = dpu_r(s, BLIT_FD9_CONSTANTCOLOR0);
         uint8_t pix[8] = { color >> 24, color >> 16, color >> 8, color,
                            color >> 24, color >> 16, color >> 8, color };
         g_autofree uint8_t *row = g_malloc(w * dbytes);
 
-        if (dbytes < 4) {
+        if (dfmt_ok && dbpp >= 16) {
+            BlitPix p;
+
+            blit_px_from8(&p, pix);
+            blit_pack_row(&dfmt, &p, pix, 1);
+        } else if (dbytes < 4) {
             stl_le_p(pix, color);
         }
         for (uint32_t x = 0; x < w; x++) {

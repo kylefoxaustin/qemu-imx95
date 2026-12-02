@@ -32,6 +32,8 @@
 #define FD9_CONSTCOLOR0   0x90054
 #define FD9_LAYERPROP0    0x90058
 #define FD9_LAYEROFFSET0  0x90048
+#define FD9_CCBITS0       0x90040
+#define FD9_CCSHIFT0      0x90044
 #define FD9_FRAMEDIM      0x90060
 #define FD9_RESAMPLING    0x90064
 #define SRCBUF_ENABLE     (1u << 31)
@@ -64,6 +66,8 @@
 #define STORE9_BASEADDR0  0xe0020
 #define STORE9_DSTATTR0   0xe0030
 #define STORE9_DSTDIM     0xe0054
+#define STORE9_CCBITS     0xe005c
+#define STORE9_CCSHIFT    0xe0060
 #define STORE9_TRIGGER    0xe1014
 #define STORE9_SRCSEL     0xe100c
 #define SRCSEL_FETCHROT9  0x05
@@ -177,6 +181,151 @@ static void set_blend(QTestState *qts, uint32_t func)
     hif(qts, func);
     hif(qts, func);
     hif_w2(qts, BLEND9_MODE1, GL_FUNC_ADD2, GL_FUNC_ADD2);
+}
+
+/*
+ * Buffer formats: COLORCOMPONENTBITS / COLORCOMPONENTSHIFT hold the width and
+ * bit position of R [31:24], G [23:16], B [15:8] and A [7:0].
+ */
+#define CC(r, g, b, a)    (((r) << 24) | ((g) << 16) | ((b) << 8) | (a))
+#define CC_RGBA8888_BITS  CC(8, 8, 8, 8)
+#define CC_RGBA8888_SHIFT CC(0, 8, 16, 24)
+#define CC_XRGB8888_BITS  CC(8, 8, 8, 0)
+#define CC_XRGB8888_SHIFT CC(8, 16, 24, 0)
+#define CC_RGB888_BITS    CC(8, 8, 8, 0)
+#define CC_RGB888_SHIFT   CC(0, 8, 16, 0)
+#define CC_RGB565_BITS    CC(5, 6, 5, 0)
+#define CC_RGB565_SHIFT   CC(11, 5, 0, 0)
+
+/* One-row (@n pixel) FetchDecode9 source of format bpp/bits/shift. */
+static void set_row_src(QTestState *qts, uint64_t gpa, int n, int bpp,
+                        uint32_t bits, uint32_t shift)
+{
+    hif_w2(qts, FD9_BASEADDRESS0, (uint32_t)gpa, (uint32_t)(gpa >> 32));
+    hif_w1(qts, FD9_SRCBUFATTR0, ATTR_SRC(n * bpp / 8, bpp));
+    hif_w1(qts, FD9_SRCBUFDIM0, DIM(n, 1));
+    hif_w1(qts, FD9_CCBITS0, bits);
+    hif_w1(qts, FD9_CCSHIFT0, shift);
+    hif_w1(qts, FD9_FRAMEDIM, DIM(n, 1));
+    hif_w1(qts, FD9_LAYERPROP0, SRCBUF_ENABLE);
+}
+
+/* One-row (@n pixel) Store9 destination of format bpp/bits/shift. */
+static void set_row_dst(QTestState *qts, uint64_t gpa, int n, int bpp,
+                        uint32_t bits, uint32_t shift)
+{
+    hif_w2(qts, STORE9_BASEADDR0, (uint32_t)gpa, (uint32_t)(gpa >> 32));
+    hif_w1(qts, STORE9_DSTATTR0, ATTR_DST(n * bpp / 8, bpp));
+    hif_w1(qts, STORE9_DSTDIM, DIM(n, 1));
+    hif_w1(qts, STORE9_CCBITS, bits);
+    hif_w1(qts, STORE9_CCSHIFT, shift);
+}
+
+/*
+ * The format tests use pixels 0..7 of row 3 of g2d_ref's input pattern and
+ * the bytes an i.MX 95 board produced for them (libg2d on the same data).
+ */
+
+/* RGB565 -> RGBA8888 copy: 5 and 6-bit components widen by replication. */
+static void test_blit_fmt_rgb565_src(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t src[] = {
+        0x60, 0x28, 0x60, 0xe0, 0x61, 0x18, 0x61, 0x00,
+        0x62, 0xb8, 0x62, 0xe0, 0x63, 0x48, 0x63, 0xe8,
+    };
+    static const uint8_t want[] = {
+        0x29, 0x0c, 0x00, 0xff, 0xe7, 0x0c, 0x00, 0xff,
+        0x18, 0x0c, 0x08, 0xff, 0x00, 0x0c, 0x08, 0xff,
+        0xbd, 0x0c, 0x10, 0xff, 0xe7, 0x0c, 0x10, 0xff,
+        0x4a, 0x0c, 0x18, 0xff, 0xef, 0x0c, 0x18, 0xff,
+    };
+    uint8_t got[sizeof(want)];
+
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    memset(got, 0xcd, sizeof(got));
+    qtest_memwrite(qts, DST_GPA, got, sizeof(got));
+    set_row_src(qts, SRC_GPA, 8, 16, CC_RGB565_BITS, CC_RGB565_SHIFT);
+    set_row_dst(qts, DST_GPA, 8, 32, CC_RGBA8888_BITS, CC_RGBA8888_SHIFT);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+    qtest_quit(qts);
+}
+
+/* RGBA8888 -> RGB888 store: three bytes per pixel, alpha dropped. */
+static void test_blit_fmt_rgb888_dst(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t src[] = {
+        0x00, 0x0f, 0x2c, 0x00, 0x04, 0x0f, 0xe5, 0x04,
+        0x08, 0x0f, 0x1c, 0x08, 0x0c, 0x0f, 0x00, 0x0c,
+        0x10, 0x0f, 0xbb, 0x10, 0x14, 0x0f, 0xe7, 0x14,
+        0x18, 0x0f, 0x4a, 0x18, 0x1c, 0x0f, 0xef, 0x1c,
+    };
+    static const uint8_t want[] = {
+        0x00, 0x0f, 0x2c, 0x04, 0x0f, 0xe5, 0x08, 0x0f,
+        0x1c, 0x0c, 0x0f, 0x00, 0x10, 0x0f, 0xbb, 0x14,
+        0x0f, 0xe7, 0x18, 0x0f, 0x4a, 0x1c, 0x0f, 0xef,
+    };
+    uint8_t got[sizeof(want) + 4];
+
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    memset(got, 0xcd, sizeof(got));
+    qtest_memwrite(qts, DST_GPA, got, sizeof(got));
+    set_row_src(qts, SRC_GPA, 8, 32, CC_RGBA8888_BITS, CC_RGBA8888_SHIFT);
+    set_row_dst(qts, DST_GPA, 8, 24, CC_RGB888_BITS, CC_RGB888_SHIFT);
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(want), want, sizeof(want));
+    /* nothing is written past the row */
+    g_assert_cmphex(got[sizeof(want)], ==, 0xcd);
+    qtest_quit(qts);
+}
+
+/*
+ * XRGB8888 source (alpha width 0) blended over RGBA8888 with SRC_OVER: the
+ * absent alpha reads as opaque, so the result is the source colour with
+ * alpha 0xff whatever the destination holds.
+ */
+static void test_blit_fmt_x_src_blend(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    static const uint8_t src[] = {
+        0x00, 0x00, 0x0f, 0x2c, 0x04, 0x04, 0x0f, 0xe5,
+        0x08, 0x08, 0x0f, 0x1c, 0x0c, 0x0c, 0x0f, 0x00,
+        0x10, 0x10, 0x0f, 0xbb, 0x14, 0x14, 0x0f, 0xe7,
+        0x18, 0x18, 0x0f, 0x4a, 0x1c, 0x1c, 0x0f, 0xef,
+    };
+    static const uint8_t want[] = {
+        0x00, 0x0f, 0x2c, 0xff, 0x04, 0x0f, 0xe5, 0xff,
+        0x08, 0x0f, 0x1c, 0xff, 0x0c, 0x0f, 0x00, 0xff,
+        0x10, 0x0f, 0xbb, 0xff, 0x14, 0x0f, 0xe7, 0xff,
+        0x18, 0x0f, 0x4a, 0xff, 0x1c, 0x0f, 0xef, 0xff,
+    };
+    uint8_t dst[sizeof(want)], got[sizeof(want)];
+    int i;
+
+    for (i = 0; i < (int)sizeof(dst); i += 4) {
+        dst[i] = 0x90 + i;
+        dst[i + 1] = 0x20 + i;
+        dst[i + 2] = 0x55;
+        dst[i + 3] = 0x30 + i * 4;               /* translucent destination */
+    }
+    qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    qtest_memwrite(qts, DST_GPA, dst, sizeof(dst));
+    set_row_src(qts, SRC_GPA, 8, 32, CC_XRGB8888_BITS, CC_XRGB8888_SHIFT);
+    /* ALPHASRC on the source, as libg2d sets it for a plain blit */
+    hif_w1(qts, FD9_LAYERPROP0, SRCBUF_ENABLE | LP_ALPHASRC);
+    set_row_dst(qts, DST_GPA, 8, 32, CC_RGBA8888_BITS, CC_RGBA8888_SHIFT);
+    set_blend(qts, BLEND_FUNC(GL_ONE, GL_1_SRC_ALPHA));
+    trigger(qts);
+
+    qtest_memread(qts, DST_GPA, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+    qtest_quit(qts);
 }
 
 static void test_blit_fill(void)
@@ -635,5 +784,8 @@ int main(int argc, char **argv)
     qtest_add_func("imx95/blit/premultiplied", test_blit_premultiplied);
     qtest_add_func("imx95/blit/mirror", test_blit_mirror);
     qtest_add_func("imx95/blit/rotate", test_blit_rotate);
+    qtest_add_func("imx95/blit/fmt-rgb565-src", test_blit_fmt_rgb565_src);
+    qtest_add_func("imx95/blit/fmt-rgb888-dst", test_blit_fmt_rgb888_dst);
+    qtest_add_func("imx95/blit/fmt-x-src-blend", test_blit_fmt_x_src_blend);
     return g_test_run();
 }
