@@ -344,7 +344,7 @@ static void test_blit_fill_64bpp(void)
 /*
  * SRC_OVER blend (BlitBlend9): dst = src + dst*(1-src_alpha). Byte order per
  * pixel is R,G,B,A. A half-alpha source over an opaque dest must give the
- * SRC_OVER result (255-factor arithmetic, integer /255) exactly once: the
+ * SRC_OVER result (10-bit blend arithmetic) exactly once: the
  * TRIGGER_SEQUENCE_COMPLETE write that follows the blit, and a later command
  * list that holds only that write, must not blend a second time.
  */
@@ -372,10 +372,10 @@ static void test_blit_blend(void)
 
     qtest_memread(qts, DST_GPA, got, sizeof(got));
     for (i = 0; i < (int)sizeof(got); i += 4) {
-        /* colour: (0x80*255 + 0x40*(255-128))/255 = 40768/255 = 159 = 0x9f */
-        g_assert_cmphex(got[i], ==, 0x9f);
-        g_assert_cmphex(got[i + 1], ==, 0x9f);
-        g_assert_cmphex(got[i + 2], ==, 0x9f);
+        /* colour: 0x80 + 0x40*(1-0x80/255) on the fitted 10-bit path = 0xa0 */
+        g_assert_cmphex(got[i], ==, 0xa0);
+        g_assert_cmphex(got[i + 1], ==, 0xa0);
+        g_assert_cmphex(got[i + 2], ==, 0xa0);
         /* alpha: (0x80*255 + 0xff*127)/255 = 65025/255 = 255 = 0xff */
         g_assert_cmphex(got[i + 3], ==, 0xff);
     }
@@ -520,10 +520,10 @@ static void test_blit_premultiplied(void)
 
     qtest_memread(qts, DST_GPA, got, sizeof(got));
     for (i = 0; i < (int)sizeof(got); i += 4) {
-        /* Cs' = 64, Cd' = 144: (64 * 255 + 144 * 127) / 255 = 135 */
-        g_assert_cmphex(got[i], ==, 0x87);
-        g_assert_cmphex(got[i + 1], ==, 0x87);
-        g_assert_cmphex(got[i + 2], ==, 0x87);
+        /* Cs' = 0x40, Cd' = 0x90 premultiplied; 10-bit blend gives 0x88 */
+        g_assert_cmphex(got[i], ==, 0x88);
+        g_assert_cmphex(got[i + 1], ==, 0x88);
+        g_assert_cmphex(got[i + 2], ==, 0x88);
         /* (128 * 255 + 192 * 127) / 255 = 223 */
         g_assert_cmphex(got[i + 3], ==, 0xdf);
     }

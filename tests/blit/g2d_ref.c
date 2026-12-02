@@ -405,14 +405,14 @@ static void setup_surface(struct g2d_surface *s, int fmt, struct g2d_buf *b,
     s->rot = G2D_ROTATION_0;
 }
 
-static int dump_file(const char *dir, const char *name, const void *data,
-                     size_t len)
+static int dump_file_ext(const char *dir, const char *name, const char *ext,
+                         const void *data, size_t len)
 {
     char path[512];
     FILE *f;
     int ok;
 
-    snprintf(path, sizeof(path), "%s/%s.raw", dir, name);
+    snprintf(path, sizeof(path), "%s/%s%s", dir, name, ext);
     f = fopen(path, "wb");
     if (!f) {
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
@@ -421,6 +421,12 @@ static int dump_file(const char *dir, const char *name, const void *data,
     ok = fwrite(data, 1, len, f) == len;
     ok = fclose(f) == 0 && ok;
     return ok ? 0 : -1;
+}
+
+static int dump_file(const char *dir, const char *name, const void *data,
+                     size_t len)
+{
+    return dump_file_ext(dir, name, ".raw", data, len);
 }
 
 /* Run one case. Returns 0 on success, nonzero libg2d/host error code. */
@@ -458,6 +464,15 @@ static int run_case(const struct tcase *c, struct g2d_buf *sbuf,
     }
     if (g2d_cache_op(dbuf, G2D_CACHE_FLUSH)) {
         return -2;
+    }
+    if (getenv("G2D_REF_DUMP_INPUTS")) {
+        /* Optional: save the inputs next to the result for offline fits. */
+        fmt_layout(c->dfmt, dw, dh, off, &dsize);
+        dump_file_ext(outdir, c->name, ".dst0.raw", dbuf->buf_vaddr, dsize);
+        if (c->kind == K_BLIT) {
+            dump_file_ext(outdir, c->name, ".src.raw", sbuf->buf_vaddr,
+                          SRC_ALLOC);
+        }
     }
 
     if (g2d_open(&h) || !h) {

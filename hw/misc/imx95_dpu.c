@@ -989,70 +989,118 @@ static const GraphicHwOps imx95_dpu_gfx_ops = {
  * destination strides; ROP, alpha-blend and scaling come in later commits.
  */
 /*
- * BlitBlend9 blend factor for channel @c (0..2 = R,G,B, 3 = A) as a numerator
- * over 255. @sp/@dp are the source/destination pixels, @cc the constant colour,
- * each as bytes R,G,B,A.
+ * Blit pixel arithmetic. The blend engine computes with 10 bits per channel.
+ * The conversions and roundings below were fitted against the output of
+ * i.MX 95 silicon (alpha ramps, global alpha and premultiply cases), not
+ * taken from documentation; they reproduce every sampled pixel.
+ *
+ * An 8-bit colour c becomes 10 bits by bit replication. An 8-bit alpha a
+ * becomes a blend factor on a 0..1024 scale (1024 = 1.0) as 4 * (a + (a >> 7)),
+ * and a product of a 10-bit value with a factor is (x * f + 512) >> 10.
  */
-static uint32_t blit_blend_factor(uint32_t f, int c, const uint8_t *sp,
-                                  const uint8_t *dp, const uint8_t *cc)
+typedef struct BlitPix {
+    uint16_t c[4];  /* R, G, B and the alpha channel's blend input, 10 bits */
+    uint16_t f;     /* alpha as a blend factor, 0..1024 */
+    uint8_t a;      /* alpha after the layer controls, 8 bits */
+} BlitPix;
+
+static uint32_t blit_expand10(uint32_t c)
+{
+    return (c << 2) | (c >> 6);
+}
+
+/* Blend factor (0..1024) of an 8-bit value. */
+static uint32_t blit_factor8(uint32_t a)
+{
+    return (a + (a >> 7)) << 2;
+}
+
+static uint32_t blit_scale10(uint32_t x, uint32_t f)
+{
+    return (x * f + 512) >> 10;
+}
+
+/*
+ * Blend factor for channel @c (0..2 = R,G,B, 3 = A) on the 0..1024 scale.
+ * @cc is the constant colour as bytes R,G,B,A.
+ */
+static uint32_t blit_blend_factor(uint32_t f, int c, const BlitPix *sp,
+                                  const BlitPix *dp, const uint8_t *cc)
 {
     switch (f) {
-    case GL_ZERO:                     return 0;
-    case GL_ONE:                      return 255;
-    case GL_SRC_COLOR:                return sp[c];
-    case GL_ONE_MINUS_SRC_COLOR:      return 255 - sp[c];
-    case GL_SRC_ALPHA:                return sp[3];
-    case GL_ONE_MINUS_SRC_ALPHA:      return 255 - sp[3];
-    case GL_DST_ALPHA:                return dp[3];
-    case GL_ONE_MINUS_DST_ALPHA:      return 255 - dp[3];
-    case GL_DST_COLOR:                return dp[c];
-    case GL_ONE_MINUS_DST_COLOR:      return 255 - dp[c];
+    case GL_ZERO:
+        return 0;
+    case GL_ONE:
+        return 1024;
+    case GL_SRC_COLOR:
+        return c == 3 ? sp->f : blit_factor8(sp->c[c] >> 2);
+    case GL_ONE_MINUS_SRC_COLOR:
+        return 1024 - (c == 3 ? sp->f : blit_factor8(sp->c[c] >> 2));
+    case GL_SRC_ALPHA:
+        return sp->f;
+    case GL_ONE_MINUS_SRC_ALPHA:
+        return 1024 - sp->f;
+    case GL_DST_ALPHA:
+        return dp->f;
+    case GL_ONE_MINUS_DST_ALPHA:
+        return 1024 - dp->f;
+    case GL_DST_COLOR:
+        return c == 3 ? dp->f : blit_factor8(dp->c[c] >> 2);
+    case GL_ONE_MINUS_DST_COLOR:
+        return 1024 - (c == 3 ? dp->f : blit_factor8(dp->c[c] >> 2));
     case GL_SRC_ALPHA_SATURATE:
-        return c == 3 ? 255 : MIN(sp[3], 255 - dp[3]);
-    case GL_CONSTANT_COLOR:           return cc[c];
-    case GL_ONE_MINUS_CONSTANT_COLOR: return 255 - cc[c];
-    case GL_CONSTANT_ALPHA:           return cc[3];
-    case GL_ONE_MINUS_CONSTANT_ALPHA: return 255 - cc[3];
+        return c == 3 ? 1024 : MIN(sp->f, 1024 - dp->f);
+    case GL_CONSTANT_COLOR:
+        return blit_factor8(cc[c]);
+    case GL_ONE_MINUS_CONSTANT_COLOR:
+        return 1024 - blit_factor8(cc[c]);
+    case GL_CONSTANT_ALPHA:
+        return blit_factor8(cc[3]);
+    case GL_ONE_MINUS_CONSTANT_ALPHA:
+        return 1024 - blit_factor8(cc[3]);
     default:
         qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit blend factor 0x%x\n", f);
         return 0;
     }
 }
 
-/* One channel of a BlitBlend9 blend, clamped to 0..255. */
+/* One channel of a BlitBlend9 blend, back to 8 bits. */
 static uint8_t blit_blend_channel(uint32_t func, uint32_t mode, int c,
-                                  const uint8_t *sp, const uint8_t *dp,
+                                  const BlitPix *sp, const BlitPix *dp,
                                   const uint8_t *cc)
 {
-    /* Products over 255; sum before dividing, as g2d_basic_test does. */
-    int32_t s = sp[c] * blit_blend_factor(BLIT_BLEND_SRC_FUNC(func), c,
-                                          sp, dp, cc);
-    int32_t d = dp[c] * blit_blend_factor(BLIT_BLEND_DST_FUNC(func), c,
-                                          sp, dp, cc);
-    int32_t v;
+    uint32_t x = sp->c[c], y = dp->c[c];
+    /* The alpha channel sums without the rounding term, colours with it. */
+    uint32_t rnd = c == 3 ? 0 : 512;
+    uint32_t s = x * blit_blend_factor(BLIT_BLEND_SRC_FUNC(func), c,
+                                       sp, dp, cc);
+    uint32_t d = y * blit_blend_factor(BLIT_BLEND_DST_FUNC(func), c,
+                                       sp, dp, cc);
+    uint32_t v;
 
     switch (mode) {
     case GL_FUNC_ADD:
-        v = (s + d) / 255;
+        v = (s + d + rnd) >> 10;
         break;
     case GL_FUNC_SUBTRACT:
-        v = (s - d) / 255;
+        v = s > d ? (s - d + rnd) >> 10 : 0;
         break;
     case GL_FUNC_REVERSE_SUBTRACT:
-        v = (d - s) / 255;
+        v = d > s ? (d - s + rnd) >> 10 : 0;
         break;
     case GL_MIN:
-        v = MIN(sp[c], dp[c]);
+        v = MIN(x, y);
         break;
     case GL_MAX:
-        v = MAX(sp[c], dp[c]);
+        v = MAX(x, y);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit blend mode 0x%x\n", mode);
-        v = (s + d) / 255;
+        v = (s + d + rnd) >> 10;
         break;
     }
-    return v < 0 ? 0 : v > 255 ? 255 : v;
+    v = MIN(v, 1023);
+    return c == 3 ? MIN(255, (v + 2) >> 2) : v >> 2;
 }
 
 /*
@@ -1061,33 +1109,72 @@ static uint8_t blit_blend_channel(uint32_t func, uint32_t mode, int c,
  */
 /*
  * Apply a fetch unit's LAYERPROPERTY alpha controls to a row of @w RGBA8888
- * pixels (bytes R,G,B,A). @color is the unit's CONSTANTCOLOR0, alpha in
- * [7:0]. A LAYERPROPERTY with no alpha control set at all passes the pixels
- * through unchanged.
+ * pixels (bytes R,G,B,A), producing 10-bit pixels. @color is the unit's
+ * CONSTANTCOLOR0, alpha in [7:0]. RGBALPHASRC premultiplies the colour by
+ * the pixel's alpha, RGBALPHACONST scales it by the constant, ALPHACONST
+ * scales the alpha by the constant (ALPHASRC selects the pixel's alpha
+ * instead of opaque as its input). A LAYERPROPERTY with no alpha control
+ * set at all passes the pixels through unchanged.
  */
+static void blit_layer_px(const uint8_t *row, BlitPix *out, uint32_t w,
+                          uint32_t prop, uint32_t color)
+{
+    uint32_t k = color & 0xff;
+
+    for (uint32_t x = 0; x < w; x++) {
+        const uint8_t *p = row + x * 4;
+        BlitPix *o = out + x;
+        uint32_t f = blit_factor8(p[3]);
+
+        for (int c = 0; c < 3; c++) {
+            o->c[c] = blit_expand10(p[c]);
+        }
+        o->c[3] = p[3] << 2;
+        o->f = f;
+        o->a = p[3];
+        if (!(prop & BLIT_LP_ALPHA_MASK)) {
+            continue;
+        }
+        for (int c = 0; c < 3; c++) {
+            if (prop & BLIT_LP_RGBALPHASRC) {
+                o->c[c] = blit_scale10(o->c[c], f);
+            }
+            if (prop & BLIT_LP_RGBALPHACONST) {
+                o->c[c] = blit_scale10(o->c[c], blit_factor8(k));
+            }
+        }
+        uint32_t a = (prop & BLIT_LP_ALPHASRC) ? p[3] : 255;
+
+        if (prop & BLIT_LP_ALPHACONST) {
+            /* Scale on the 0..256 range, then back to 8 bits for the factor */
+            uint32_t m = ((a + (a >> 7)) * (k + (k >> 7)) + 128) >> 8;
+
+            a = m - (m >> 7);
+            o->c[3] = MIN(1023, blit_factor8(a));
+        } else {
+            o->c[3] = a << 2;
+        }
+        o->f = blit_factor8(a);
+        o->a = a;
+    }
+}
+
+/* Same, back to a row of RGBA8888 bytes (copy and rotate paths). */
 static void blit_layer_alpha(uint8_t *row, uint32_t w, uint32_t prop,
                              uint32_t color)
 {
-    uint32_t k = color & 0xff;
+    g_autofree BlitPix *px = NULL;
 
     if (!(prop & BLIT_LP_ALPHA_MASK)) {
         return;
     }
+    px = g_new(BlitPix, w);
+    blit_layer_px(row, px, w, prop, color);
     for (uint32_t x = 0; x < w; x++) {
-        uint8_t *p = row + x * 4;
-        uint32_t a = (prop & BLIT_LP_ALPHASRC) ? p[3] : 255;
-        uint32_t m = (prop & BLIT_LP_RGBALPHASRC) ? p[3] : 255;
-
-        if (prop & BLIT_LP_ALPHACONST) {
-            a = a * k / 255;
-        }
-        if (prop & BLIT_LP_RGBALPHACONST) {
-            m = m * k / 255;
-        }
         for (int c = 0; c < 3; c++) {
-            p[c] = p[c] * m / 255;
+            row[x * 4 + c] = px[x].c[c] >> 2;
         }
-        p[3] = a;
+        row[x * 4 + 3] = px[x].a;
     }
 }
 
@@ -1136,8 +1223,8 @@ static void imx95_blit_frame_size(IMX95DPUState *s, uint32_t *w, uint32_t *h)
  * alpha controls. Pixels that land outside the source buffer take the
  * unit's constant colour.
  */
-static void imx95_blit_fetch_line(IMX95DPUState *s, hwaddr fu, uint32_t fy,
-                                  uint8_t *row, uint32_t fw)
+static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu, uint32_t fy,
+                                 uint8_t *row, uint32_t fw)
 {
     uint64_t base = dpu_r(s, fu + BLIT_FU_BASEADDRESS0) |
                     ((uint64_t)dpu_r(s, fu + BLIT_FU_BASEADDRESSMSB0) << 32);
@@ -1176,7 +1263,14 @@ static void imx95_blit_fetch_line(IMX95DPUState *s, hwaddr fu, uint32_t fy,
         }
     }
     dma_account("dpu", "blit", false, (size_t)fw * 4);
-    blit_layer_alpha(row, fw, dpu_r(s, fu + BLIT_FU_LAYERPROPERTY0), color);
+}
+
+static void imx95_blit_fetch_line(IMX95DPUState *s, hwaddr fu, uint32_t fy,
+                                  uint8_t *row, uint32_t fw)
+{
+    imx95_blit_fetch_raw(s, fu, fy, row, fw);
+    blit_layer_alpha(row, fw, dpu_r(s, fu + BLIT_FU_LAYERPROPERTY0),
+                     dpu_r(s, fu + BLIT_FU_CONSTANTCOLOR0));
 }
 
 /*
@@ -1544,6 +1638,8 @@ static void imx95_blit_run(IMX95DPUState *s)
             uint8_t cc[4] = { ccv >> 24, ccv >> 16, ccv >> 8, ccv };
             g_autofree uint8_t *srow = g_malloc(w * 4);
             g_autofree uint8_t *drow = g_malloc(w * 4);
+            g_autofree BlitPix *spx = g_new(BlitPix, w);
+            g_autofree BlitPix *dpx = g_new(BlitPix, w);
 
             for (int c = 0; c < 4; c++) {
                 func[c] = dpu_r(s, BLIT_BLEND9_REDFUNC + 4 * c);
@@ -1559,20 +1655,22 @@ static void imx95_blit_run(IMX95DPUState *s)
                  * Store9 writes (libg2d points FetchRot9 at the same pixels)
                  * with FetchRot9's alpha controls.
                  */
-                imx95_blit_fetch_line(s, BLIT_FU_FD9, y, srow, w);
+                imx95_blit_fetch_raw(s, BLIT_FU_FD9, y, srow, w);
+                blit_layer_px(srow, spx, w,
+                              dpu_r(s, BLIT_FU_FD9 + BLIT_FU_LAYERPROPERTY0),
+                              dpu_r(s, BLIT_FU_FD9 + BLIT_FU_CONSTANTCOLOR0));
                 cpu_physical_memory_read(dbase + (uint64_t)y * dstride, drow,
                                          w * 4);
                 dma_account("dpu", "blit", false, w * 4);
-                blit_layer_alpha(drow, w, dpu_r(s, BLIT_FR9_LAYERPROPERTY0),
-                                 dpu_r(s, BLIT_FR9_CONSTANTCOLOR0));
+                blit_layer_px(drow, dpx, w,
+                              dpu_r(s, BLIT_FR9_LAYERPROPERTY0),
+                              dpu_r(s, BLIT_FR9_CONSTANTCOLOR0));
                 for (uint32_t x = 0; x < w; x++) {
-                    uint8_t *sp = srow + x * 4, *dp = drow + x * 4;
-                    uint8_t out[4];
                     for (int c = 0; c < 4; c++) {
-                        out[c] = blit_blend_channel(func[c], mode[c], c,
-                                                    sp, dp, cc);
+                        drow[x * 4 + c] =
+                            blit_blend_channel(func[c], mode[c], c,
+                                               &spx[x], &dpx[x], cc);
                     }
-                    memcpy(dp, out, 4);
                 }
                 cpu_physical_memory_write(dbase + (uint64_t)y * dstride, drow,
                                           w * 4);
