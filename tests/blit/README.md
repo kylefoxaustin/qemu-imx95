@@ -87,3 +87,37 @@ KBUILD=<kernel build>  SM_ELF=<m33_image.elf>   ./tests/blit/run.sh
 
 Set `BLIT_TRACE=1` to capture the blit command-stream trace (verbose) to
 `$QERR` for debugging the cmdlist / register decode.
+
+## Reference blits against silicon — `g2d_ref`
+
+`g2d_ref.c` runs a fixed table of 77 G2D operations (copy, clear, every blend
+mode, global and premultiplied alpha, rotations, flips, scaling, crop,
+clipping, CSC, and the 12 RGB and 10 YUV formats as source and destination)
+on inputs generated from a fixed seed, and writes each destination buffer to
+`<outdir>/<case>.raw`. `g2d-ref-expected.txt` holds the SHA-256 of every case
+as produced on an i.MX 95 board with the same libg2d-dpu release as the BSP
+image; the run is deterministic. Running the same binary in the guest and
+comparing hashes shows, case by case, where the model differs from silicon.
+
+```
+CC=<aarch64-poky-linux-gcc> SYSROOT=<recipe-sysroot with g2d.h> OUT=<dir> \
+    ./tests/blit/build-g2d-ref.sh
+```
+
+## Running commands in the guest — `guest-run.sh`
+
+Boots the BSP Linux to a root shell on a qcow2 overlay of the image (the image
+itself is never written), runs the given commands, prints their output and
+powers off. `--trace` sets `IMX95_DPU_TRACE=1` and keeps QEMU's stderr in
+`$WORK/trace.log`; `--share DIR` exports a host directory over virtio-9p at
+`/mnt/host`. Writes of more than a few KiB to the share fail in the guest, so
+keep large results in the guest's `/tmp` and copy back only small files.
+
+```
+QEMU=... KERNEL=Image DTB=... SM_ELF=m33_image.elf DISK=image.wic \
+    ./tests/blit/guest-run.sh --trace --share out/ -- \
+    '/mnt/host/g2d_ref /tmp/o; cd /tmp/o && sha256sum *.raw > /mnt/host/sums.txt'
+```
+
+`scripts/imx95-dpu-trace.py` decodes the trace: one block per blit with every
+blit unit's registers (`--summary`, `--diff`, `--blit N`, `--units fd9,bb9`).
