@@ -55,7 +55,7 @@ present:
   - { block: "LPUART x8",                          tier: A, test: boot,                       evidence: "Console on ttyLP0; LPUART3 RX-DMA drives the UART interconnect" }
   # --- Display / GPU 2D (Tier A) ---
   - { block: "DPU display + compositing",          tier: A, test: "harness:dpu-display",      evidence: "FetchLayer/FrameGen scanout, LayerBlend compositing, six-Tux boot logo" }
-  - { block: "DPU 2D blit engine",                 tier: A, test: "qtest:imx95-blit-test",    evidence: "copy/fill/Porter-Duff blend/scale/rotate/CSC compute to guest memory" }
+  - { block: "DPU 2D blit engine",                 tier: A, test: "qtest:imx95-blit-test",    evidence: "copy/fill/blend/scale/rotate/warp/YUV and CSC compute to guest memory; 113 of 114 libg2d reference blits byte-identical to a board (harness, not CI); optional timed completion (blit-timing)" }
   - { block: "LVDS (LDB) display output",          tier: A, test: "harness:dpu-display",      evidence: "dpu95 binds LVDS-1, panel scanout" }
   # --- Audio (Tier A) ---
   - { block: "SAI3 + WM8962 playback",             tier: A, test: "harness:audio-playback",
@@ -143,7 +143,7 @@ readme_groups:
       evidence: "Console I/O on ttyLP0; LPUART3 RX-DMA drives the UART interconnect",
       blocks: ["LPUART x8"] }
   - { label: "Display — DPU scanout + compositing, 2D blit engine, LVDS (Weston desktop)", tier: A,
-      evidence: "FetchLayer/FrameGen scanout + LayerBlend compositing (six-Tux logo); the 2D blit computes copy/blend/scale/rotate/CSC; a stock imx-image-full rootfs brings up Weston on the DPU/LVDS output",
+      evidence: "FetchLayer/FrameGen scanout + LayerBlend compositing (six-Tux logo); the 2D blit computes copy/blend/scale/rotate/warp/YUV/CSC (113 of 114 libg2d reference blits match a board); a stock imx-image-full rootfs brings up Weston on the DPU/LVDS output",
       blocks: ["DPU display + compositing", "DPU 2D blit engine", "LVDS (LDB) display output"] }
   - { label: "Audio — WM8962/SAI3 playback + MICFIL PDM capture + SPDIF/XCVR", tier: A,
       evidence: "square wave -> eDMA -> SAI FIFO byte-checked; MICFIL real PDM samples to userspace",

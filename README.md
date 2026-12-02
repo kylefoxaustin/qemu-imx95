@@ -277,7 +277,7 @@ fails if one of them starts passing, so a record cannot outlive its defect.
 | Storage — uSDHC (SD + eMMC) + FlexSPI NOR | A | SDHCI/ADMA block r/w, ext4 mmcblk r/w/sync (Weston off eMMC rootfs); FlexSPI boots from real flash contents |
 | eDMA v3/v5 | A | Real TCD execution — audio FIFO drains, SPI/I2C, full-duplex byte-locked interleave |
 | Serial console — LPUART x8 | A | Console I/O on ttyLP0; LPUART3 RX-DMA drives the UART interconnect |
-| Display — DPU scanout + compositing, 2D blit engine, LVDS (Weston desktop) | A | FetchLayer/FrameGen scanout + LayerBlend compositing (six-Tux logo); the 2D blit computes copy/blend/scale/rotate/CSC; a stock imx-image-full rootfs brings up Weston on the DPU/LVDS output |
+| Display — DPU scanout + compositing, 2D blit engine, LVDS (Weston desktop) | A | FetchLayer/FrameGen scanout + LayerBlend compositing (six-Tux logo); the 2D blit computes copy/blend/scale/rotate/warp/YUV/CSC (113 of 114 libg2d reference blits match a board); a stock imx-image-full rootfs brings up Weston on the DPU/LVDS output |
 | Audio — WM8962/SAI3 playback + MICFIL PDM capture + SPDIF/XCVR | A | ✗ **known broken:** SAI3 + WM8962 playback — see Known broken below. square wave -> eDMA -> SAI FIFO byte-checked; MICFIL real PDM samples to userspace |
 | Camera — MIPI CSI-2 -> ISI capture + virtual (host-frame) camera | A | 5 byte-checked frames off /dev/video0; ISI scans real host frames into V4L2 buffers |
 | Camera ISP (NeoISP) — raw Bayer developed to colour | A | stock V4L2 mem2mem: Bayer in, developed image out, per-channel r = 0.995/0.998/1.000; and in batch, many distinct frames in one boot with a receipt of distinct input AND output hashes over a read-only input share |

@@ -54,6 +54,13 @@ The ``imx95-19x19-evk`` machine implements the following devices:
    interrupts are funnelled through a ``fsl,imx-irqsteer`` model, so the
    ``dpu95`` driver binds, atomic commits complete on interrupt, and the
    kernel boot logo renders at 1920x1200 on the LVDS panel timing
+ * DPU 2D blit engine: the ``dpu95`` blit render node, driven by NXP's
+   ``libg2d``, runs through a model of the command sequencer (with real
+   SYNC stalls), the blit fetch units, BlitBlend9, the scalers, the warp
+   path and Store9, and computes the result into guest memory. The G2D
+   sample programs, ``g2d_yuv_test`` and the GStreamer ``imxvideoconvert_g2d``
+   and ``imxcompositor_g2d`` elements give the same output as on a board
+   (see ``Caveats``)
  * Audio: eDMA (``hw/dma/imx95_edma.c``), SAI and MICFIL front-ends, and
    a WM8962 I2C codec, so all three EVK ASoC cards register
    (``wm8962-audio``, ``micfil-audio``, ``bt-sco-audio``)
@@ -467,6 +474,58 @@ Caveats
   No Mali Vulkan ICD is installed - the userspace is Arm's proprietary
   libmali, not Mesa - so ``vulkaninfo`` reports
   ``ERROR_INCOMPATIBLE_DRIVER``.
+
+* **The DPU 2D blit engine is verified against silicon only for what
+  libg2d drives.** The inputs and outputs below were compared with an i.MX 95
+  board running the same BSP and ``libg2d`` release.
+
+  - 113 of 114 reference blits (``tests/blit/g2d_ref.c``) give the same bytes
+    as the board: copy, clear, the Porter-Duff blends, global and
+    premultiplied alpha, rotation and flips, scaling, crop and clip, the 12
+    RGB and 10 YUV formats as source and destination, colour conversion and
+    warp. The one difference is ``scale_down_50x37``, a shrink where the
+    scaler's rounding of ties is not reproduced. The expected hashes are in
+    ``tests/blit/g2d-ref-expected.txt``.
+  - ``g2d_basic_test`` and ``g2d_dmabuf_blit_test`` pass. Five
+    ``g2d_yuv_test`` conversions (including a downscale and an upscale on
+    pseudo-random input), the four GStreamer test pipelines and the
+    ``g2d_wayland_shm_test`` and ``g2d_wayland_cf_test`` programs behave as on
+    the board; ``g2d_wayland_dmabuf_test`` crashes on both.
+  - Not modelled, and logged when a client asks for it: ROP9 operations
+    (libg2d only uses the pass-through), YUV conversion modes other than
+    full-range BT.601, YUV sources on the rotate/warp fetch unit, blend
+    combined with scaling, the scaler start phase and its nearest-neighbour
+    filter, the colour, constant and min/max/subtract blend settings (no
+    silicon data), error halt of the sequencer, and 4K warp. Blur is
+    accepted and ignored, as on the board.
+
+  By default a blit completes inside the ``STORE9_START`` register write. The
+  device property ``blit-timing`` (set with
+  ``-global driver=imx95.dpu,property=blit-timing,value=on``) completes it
+  later instead: after a delay computed from the engine's throughput (2 pixels
+  per clock for a fill, 1 for a copy, blend or scale, 0.5 for rotate and
+  warp) at the clock given by ``blit-clock-hz`` (default 400 MHz, an assumed
+  value). The output is then written, the frame-complete and
+  sequence-complete events and their interrupts raised, and the sequencer's
+  SYNC released when the timer fires; the sequencer reports busy until then.
+  The registers are latched at ``STORE9_START``, so later writes do not change
+  a running blit. A save for migration completes a running blit first. The
+  delay is added to the time QEMU needs to compute the blit, so frame rates
+  printed by the samples still depend mostly on the host.
+
+* **Two blit-related userspace programs cannot run.** Weston's G2D renderer
+  (``use-g2d=true`` on the DRM back end) exits with ``No mali devices found``:
+  it starts the Mali userspace driver, which looks for a bound ``kbase``
+  device (``/dev/mali0``), and the Mali model only identifies the GPU, so the
+  device never appears. This is not caused by the DPU. Weston works with
+  ``--renderer=pixman``, on the DRM back end with the LVDS device tree and
+  on the RDP back end. The GStreamer ``imxvideoconvert_g2d`` and
+  ``imxcompositor_g2d`` elements are registered only if
+  ``/sys/devices/soc0/soc_id`` exists. Linux reads it from the secure
+  firmware with an SMC call, which QEMU's built-in PSCI emulation does not
+  answer, so without firmware (``el3-firmware=off``) the file is missing and
+  the elements are absent; they work when the file is provided (the board
+  comparison above used a small library to supply it).
 
 * **Some datapaths bring up without carrying data all the way.** The parts
   that are partial, rather than absent:
