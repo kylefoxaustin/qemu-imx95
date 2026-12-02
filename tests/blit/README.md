@@ -90,7 +90,7 @@ Set `BLIT_TRACE=1` to capture the blit command-stream trace (verbose) to
 
 ## Reference blits against silicon — `g2d_ref`
 
-`g2d_ref.c` runs a fixed table of 77 G2D operations (copy, clear, every blend
+`g2d_ref.c` runs a fixed table of 94 G2D operations (copy, clear, every blend
 mode, global and premultiplied alpha, rotations, flips, scaling, crop,
 clipping, CSC, and the 12 RGB and 10 YUV formats as source and destination)
 on inputs generated from a fixed seed, and writes each destination buffer to

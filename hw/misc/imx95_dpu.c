@@ -36,7 +36,8 @@
  *    back to DRAM and signals a fence via a ComCtrl SW interrupt. We decode the
  *    HIF command stream, run the configured operation, and write the result:
  *    same-format copy, constant-colour fill, Porter-Duff alpha-blend
- *    (BlitBlend9), nearest-neighbour scaling (H/VScaler9), rotation (FetchRot9)
+ *    (BlitBlend9), bilinear / box-filter scaling (H/VScaler9), rotation
+ *    (FetchRot9)
  *    and RGBA<->YUV colour conversion (CSC). qtest coverage in
  *    tests/qtest/imx95-blit-test.c (fill/copy/blend/scale, integrity oracles).
  *    ROP9 raster ops (AND/OR/XOR of source with destination) are NOT modelled:
@@ -405,7 +406,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
  * Blit scaling: a transforming blit routes FetchDecode9 -> HScaler9 (0xb0000)
  * -> VScaler9 (0xc0000) -> Store9. Each scaler's pixengcfg DYNAMIC (+0x1008)
  * CLKEN [25:24] is set when it is in the pipeline; a scaler in scaling mode
- * (CONTROL below) resizes the frame to its OUTPUT_SIZE (nearest neighbour).
+ * (CONTROL below) resizes the frame to its OUTPUT_SIZE. The scaler's source
+ * select (DYNAMIC [5:0]) holds the link id of the unit feeding it, which gives
+ * the order of the two passes: libg2d routes the vertical scaler first when
+ * enlarging and the horizontal one first when shrinking.
  */
 #define BLIT_HSCALER9_DYN   0xb1008
 #define BLIT_VSCALER9_DYN   0xc1008
@@ -418,6 +422,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_HSCALER9_CONTROL 0xb0014
 #define BLIT_VSCALER9_CONTROL 0xc0014
 #define BLIT_SCALER_ACTIVE(v) ((v) & 1u)
+#define BLIT_SCALER_UP(v)     (((v) >> 4) & 1u)   /* SCALE_MODE: 1 = enlarge */
+#define BLIT_SCALER_LINEAR(v) (((v) >> 8) & 1u)   /* FILTER_MODE: 1 = linear */
+#define BLIT_LINK_VSCALER9    0x09
+/* SETUP1 [19:0]: smaller / larger size, 1.0 = 0x80000. SETUP2 is the phase. */
+#define BLIT_HSCALER9_SETUP1  0xb000c
+#define BLIT_VSCALER9_SETUP1  0xc000c
+#define BLIT_HSCALER9_SETUP2  0xb0010
+#define BLIT_VSCALER9_SETUP2  0xc0010
 
 /*
  * Rotation / format conversion route the source through FetchRot9 (0x80000)
@@ -1922,6 +1934,270 @@ static void imx95_blit_copy_to_yuv(IMX95DPUState *s, const BlitFmt *sfmt,
     }
 }
 
+/*
+ * HScaler9 / VScaler9 arithmetic, fitted to the output of i.MX 95 silicon (the
+ * register semantics are the documented ones, the numbers below are not).
+ *
+ * The frame goes through the two scalers one after the other, each one
+ * rounding its result to the pixel precision (10 bits for colour, 8 for
+ * alpha). SETUP1 holds the scale factor F = smaller size / larger size with
+ * 1.0 = 0x80000; SETUP2 (the start phase) is always 0 for libg2d and is not
+ * modelled. A scaler pass is a list of taps per output pixel: input index and
+ * a weight on a 1.0 = 16384 scale. Every pixel's weights add up to 16384.
+ *
+ * Enlarging (CONTROL.SCALE_MODE = 1), linear: output x samples the input at
+ * (x + 1/2) / F - 1/2 (pixel centres, clamped to the first and last pixel)
+ * between its two neighbours; the weight of the right one is the fraction
+ * truncated to 14 bits. The result is (v0 w0 + v1 w1 + 8192) >> 14.
+ *
+ * Shrinking, linear: a box filter over the input span [x, x + 1) / F in input
+ * pixels (a super-sampling filter). A pixel's weight is its overlap with the
+ * span times F, truncated to 14 bits; the last pixel of the span takes what
+ * remains of 16384. Each product is truncated to 4 fractional bits, summed
+ * and rounded: (sum (v w >> 10) + 8) >> 4. Pixels past the frame edge repeat
+ * the edge pixel.
+ *
+ * FILTER_MODE 0 (nearest) was not sampled on the board: it takes the input
+ * pixel under the output pixel's centre.
+ */
+#define BLIT_SC_FRAC      14
+#define BLIT_SC_ONE       (1u << BLIT_SC_FRAC)
+#define BLIT_SC_MAX_DIM   4096u             /* scaler width limit */
+#define BLIT_SC_MAX_PIX   (16u << 20)       /* intermediate frame cap */
+
+typedef struct BlitSc {
+    uint16_t c[4];  /* R, G, B (10 bits) and A (8 bits) */
+} BlitSc;
+
+typedef struct BlitScTaps {
+    uint32_t *start;    /* first tap of output pixel i; start[n_out] = count */
+    uint32_t *idx;      /* input pixel */
+    uint32_t *wt;       /* weight, 1.0 = BLIT_SC_ONE */
+    bool up;            /* enlarging arithmetic */
+} BlitScTaps;
+
+static void blit_sc_taps_free(BlitScTaps *t)
+{
+    if (t) {
+        g_free(t->start);
+        g_free(t->idx);
+        g_free(t->wt);
+        g_free(t);
+    }
+}
+
+/* Taps that map @n_in pixels to @n_out with scale factor @F (see above). */
+static BlitScTaps *blit_sc_taps(uint32_t n_in, uint32_t n_out, uint32_t F,
+                                bool up, bool linear)
+{
+    BlitScTaps *t = g_new0(BlitScTaps, 1);
+    uint32_t cap = n_in + 2 * n_out + 8, n = 0;
+
+    t->up = up;
+    t->start = g_new(uint32_t, n_out + 1);
+    t->idx = g_new(uint32_t, cap);
+    t->wt = g_new(uint32_t, cap);
+    for (uint32_t x = 0; x < n_out; x++) {
+        t->start[x] = n;
+        if (!linear) {
+            /* centre of output pixel x in input pixels */
+            uint64_t i = up ? ((2 * (uint64_t)x + 1) * F) >> 20
+                            : ((2 * (uint64_t)x + 1) << 18) / F;
+
+            t->idx[n] = MIN(i, n_in - 1);
+            t->wt[n++] = BLIT_SC_ONE;
+        } else if (up) {
+            int64_t pos = (2 * (int64_t)x + 1) * F - (1 << 19);   /* 2^-20 */
+            uint64_t i0 = pos < 0 ? 0 : pos >> 20;
+
+            if (i0 + 1 >= n_in) {
+                t->idx[n] = n_in - 1;
+                t->wt[n++] = BLIT_SC_ONE;
+            } else {
+                uint32_t w1 = ((pos < 0 ? 0 : pos) & 0xfffff) >>
+                              (20 - BLIT_SC_FRAC);
+
+                t->idx[n] = i0;
+                t->wt[n++] = BLIT_SC_ONE - w1;
+                t->idx[n] = i0 + 1;
+                t->wt[n++] = w1;
+            }
+        } else {
+            /* span in units of 1 / F input pixels: [x, x + 1) * 2^19 */
+            uint64_t a = (uint64_t)x << 19, b = a + (1u << 19);
+            uint32_t sum = 0, first = n;
+
+            for (uint64_t i = a / F; i * F < b && n + 1 < cap; i++) {
+                uint64_t lo = MAX(a, i * F), hi = MIN(b, (i + 1) * F);
+                uint32_t w = (hi - lo) >> (19 - BLIT_SC_FRAC);
+
+                t->idx[n] = MIN(i, n_in - 1);
+                t->wt[n++] = w;
+                sum += w;
+            }
+            if (n == first) {
+                t->idx[n] = n_in - 1;
+                t->wt[n++] = 0;
+            }
+            t->wt[n - 1] += BLIT_SC_ONE - sum;
+        }
+    }
+    t->start[n_out] = n;
+    return t;
+}
+
+/* Output pixel @o of a pass over the input pixels @in, @stride apart. */
+static BlitSc blit_sc_px(const BlitScTaps *t, uint32_t o, const BlitSc *in,
+                         size_t stride)
+{
+    BlitSc r;
+
+    for (int c = 0; c < 4; c++) {
+        uint32_t acc = 0, v;
+
+        for (uint32_t k = t->start[o]; k < t->start[o + 1]; k++) {
+            v = in[t->idx[k] * stride].c[c] * t->wt[k];
+            acc += t->up ? v : v >> (BLIT_SC_FRAC - 4);
+        }
+        v = t->up ? (acc + (BLIT_SC_ONE >> 1)) >> BLIT_SC_FRAC
+                  : (acc + 8) >> 4;
+        r.c[c] = MIN(v, c == 3 ? 255 : 1023);
+    }
+    return r;
+}
+
+/* One scaler's setup from its registers; false if it does not scale. */
+static bool imx95_blit_sc_axis(IMX95DPUState *s, hwaddr dyn, hwaddr ctl,
+                               hwaddr setup1, hwaddr setup2, uint32_t n_in,
+                               uint32_t n_out, BlitScTaps **t)
+{
+    uint32_t c = dpu_r(s, ctl), f = dpu_r(s, setup1) & 0xfffff;
+
+    *t = NULL;
+    if (!BLIT_SCALER_CLKEN(dpu_r(s, dyn)) || !BLIT_SCALER_ACTIVE(c) ||
+        n_in == n_out) {
+        return false;
+    }
+    if (dpu_r(s, setup2)) {
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: scaler start phase 0x%x not "
+                      "modelled\n", dpu_r(s, setup2));
+    }
+    if (!f || f > 0x80000) {
+        /* Not programmed (or invalid): take the factor from the sizes */
+        qemu_log_mask(LOG_GUEST_ERROR, "imx95-dpu: bad scale factor 0x%x\n",
+                      f);
+        f = ((uint64_t)MIN(n_in, n_out) << 19) / MAX(n_in, n_out);
+        f = MAX(f, 1);
+    }
+    *t = blit_sc_taps(n_in, n_out, f, BLIT_SCALER_UP(c),
+                      BLIT_SCALER_LINEAR(c));
+    return true;
+}
+
+/*
+ * Scale the FetchDecode9 frame (@sw x @sh) to @w x @h and store it to the
+ * Store9 buffer. The scaler order comes from the pipeline routing. Returns
+ * false (nothing written) if the frame is too large for the intermediate
+ * buffers.
+ */
+static bool imx95_blit_scale(IMX95DPUState *s, const BlitFmt *sfmt,
+                             const BlitFmt *dfmt, uint32_t sw, uint32_t sh,
+                             uint32_t w, uint32_t h, uint64_t dbase,
+                             uint32_t dstride)
+{
+    BlitScTaps *ht = NULL, *vt = NULL;
+    bool vfirst = (dpu_r(s, BLIT_HSCALER9_DYN) & 0x3f) == BLIT_LINK_VSCALER9;
+    uint32_t mw = vfirst ? sw : w;      /* width between the two passes */
+    uint32_t mh = vfirst ? h : sh;
+    uint32_t dn = dfmt->bpp / 8;
+    g_autofree BlitSc *plane = NULL;    /* V first: the fetched frame */
+    g_autofree BlitSc *mid = NULL;      /* between the passes */
+    g_autofree BlitPix *px = NULL;
+    g_autofree BlitPix *opx = NULL;
+    g_autofree uint8_t *raw = NULL;
+    g_autofree BlitSc *line = NULL;
+    BlitSc *src;
+    bool ok = false;
+
+    imx95_blit_sc_axis(s, BLIT_HSCALER9_DYN, BLIT_HSCALER9_CONTROL,
+                       BLIT_HSCALER9_SETUP1, BLIT_HSCALER9_SETUP2, sw, w,
+                       &ht);
+    imx95_blit_sc_axis(s, BLIT_VSCALER9_DYN, BLIT_VSCALER9_CONTROL,
+                       BLIT_VSCALER9_SETUP1, BLIT_VSCALER9_SETUP2, sh, h,
+                       &vt);
+    if (MAX(MAX(sw, w), MAX(sh, h)) > BLIT_SC_MAX_DIM ||
+        (uint64_t)MAX(sw, mw) * MAX(sh, mh) > BLIT_SC_MAX_PIX) {
+        qemu_log_mask(LOG_GUEST_ERROR, "imx95-dpu: scaled blit %ux%u -> %ux%u "
+                      "too large\n", sw, sh, w, h);
+        goto out;
+    }
+    mid = g_try_new(BlitSc, (size_t)mw * mh);
+    if (vfirst) {
+        plane = g_try_new(BlitSc, (size_t)sw * sh);
+    }
+    if (!mid || (vfirst && !plane)) {
+        goto out;
+    }
+    px = g_new(BlitPix, MAX(sw, w));
+    opx = g_new(BlitPix, w);
+    raw = g_malloc((size_t)MAX(sw, w) * 4);
+    line = g_new(BlitSc, MAX(sw, w));
+
+    /* Fetch every source row; with H first it is scaled on the way in. */
+    for (uint32_t y = 0; y < sh; y++) {
+        BlitSc *row = vfirst ? plane + (size_t)y * sw : line;
+
+        imx95_blit_fetch_line(s, BLIT_FU_FD9, sfmt, y, px, raw, sw);
+        for (uint32_t x = 0; x < sw; x++) {
+            row[x] = (BlitSc){ { px[x].c[0], px[x].c[1], px[x].c[2],
+                                 px[x].a } };
+        }
+        if (!vfirst) {
+            BlitSc *m = mid + (size_t)y * mw;
+
+            for (uint32_t x = 0; x < mw; x++) {
+                m[x] = ht ? blit_sc_px(ht, x, line, 1) : line[x];
+            }
+        }
+    }
+    if (vfirst) {
+        for (uint32_t y = 0; y < mh; y++) {
+            for (uint32_t x = 0; x < mw; x++) {
+                mid[(size_t)y * mw + x] = vt ?
+                    blit_sc_px(vt, y, plane + x, sw) :
+                    plane[(size_t)y * sw + x];
+            }
+        }
+    }
+
+    /* Second pass, packed and written row by row */
+    src = mid;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            BlitSc c;
+
+            if (vfirst) {
+                c = ht ? blit_sc_px(ht, x, src + (size_t)y * mw, 1) :
+                         src[(size_t)y * mw + x];
+            } else {
+                c = vt ? blit_sc_px(vt, y, src + x, mw) :
+                         src[(size_t)y * mw + x];
+            }
+            opx[x] = (BlitPix){ .c = { c.c[0], c.c[1], c.c[2], c.c[3] << 2 },
+                                .f = blit_factor8(c.c[3]), .a = c.c[3] };
+        }
+        blit_pack_row(dfmt, opx, raw, w);
+        cpu_physical_memory_write(dbase + (uint64_t)y * dstride, raw,
+                                  (size_t)w * dn);
+        dma_account("dpu", "blit", true, (size_t)w * dn);
+    }
+    ok = true;
+out:
+    blit_sc_taps_free(ht);
+    blit_sc_taps_free(vt);
+    return ok;
+}
+
 static void imx95_blit_run(IMX95DPUState *s)
 {
     uint32_t store_src = dpu_r(s, BLIT_STORE9_SRCSEL) & 0x3f;
@@ -2014,10 +2290,9 @@ static void imx95_blit_run(IMX95DPUState *s)
         if (scale) {
             /*
              * Transforming blit: HScaler9/VScaler9 in the pipeline scale the
-             * source rect to the destination rect. Nearest-neighbour resample
-             * (the HW uses a bilinear filter; this matches in flat regions).
+             * source rect to the destination rect (imx95_blit_scale()).
              */
-            if (!scaler_on || !rgb) {
+            if (!scaler_on || !(rgb || (yuv && !dst_yuv))) {
                 if (s->trace) {
                     qemu_log("imx95-dpu: blit unsupported transform "
                              "(src %ux%u -> dst %ux%u, scaler %s)\n",
@@ -2025,27 +2300,8 @@ static void imx95_blit_run(IMX95DPUState *s)
                 }
                 return;
             }
-            g_autofree uint8_t *raw = g_malloc((size_t)MAX(sw, w) * 4);
-            g_autofree BlitPix *spx = g_new(BlitPix, sw);
-            g_autofree BlitPix *opx = g_new(BlitPix, w);
-            uint32_t sn = sfmt.bpp / 8, dn = dfmt.bpp / 8;
-
-            for (uint32_t y = 0; y < h; y++) {
-                uint32_t sy = (uint32_t)((uint64_t)y * sh / h);
-
-                cpu_physical_memory_read(sbase + (uint64_t)sy * sstride, raw,
-                                         (size_t)sw * sn);
-                dma_account("dpu", "blit", false, (size_t)sw * sn);
-                blit_unpack_row(&sfmt, raw, spx, sw);
-                for (uint32_t x = 0; x < w; x++) {
-                    opx[x] = spx[(uint32_t)((uint64_t)x * sw / w)];
-                }
-                blit_pack_row(&dfmt, opx, raw, w);
-                cpu_physical_memory_write(dbase + (uint64_t)y * dstride, raw,
-                                          (size_t)w * dn);
-                dma_account("dpu", "blit", true, (size_t)w * dn);
-            }
-            if (s->trace) {
+            if (imx95_blit_scale(s, &sfmt, &dfmt, sw, sh, w, h, dbase,
+                                 dstride) && s->trace) {
                 qemu_log("imx95-dpu: blit SCALE %ux%u -> %ux%u src=0x%" PRIx64
                          " dst=0x%" PRIx64 "\n", sw, sh, w, h, sbase, dbase);
             }

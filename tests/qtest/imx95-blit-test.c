@@ -157,7 +157,14 @@
 #define VSCALER9_DYN      0xc1008
 #define HSCALER9_CONTROL  0xb0014
 #define VSCALER9_CONTROL  0xc0014
+#define HSCALER9_SETUP1   0xb000c
+#define VSCALER9_SETUP1   0xc000c
 #define SCALER_ON(out)    ((((out) - 1) << 16) | 0x111)
+/* CONTROL as libg2d programs it: MODE, SCALE_MODE (enlarge), FILTER_MODE */
+#define SCALER_CTL(out, up) ((((out) - 1) << 16) | 0x101 | ((up) ? 0x10 : 0))
+#define LINK_HSCALER9     0x08
+#define LINK_VSCALER9     0x09
+#define LINK_FD9          0x03
 
 #define RAM_BASE          0x80000000ULL
 #define SRC_GPA           (RAM_BASE + 0x02000000)
@@ -632,50 +639,150 @@ static void test_blit_blend_dst_neutral(void)
 }
 
 /*
- * Scaling blit: the frame is the 4x4 source, both scalers in scaling mode with
- * an 8-pixel OUTPUT_SIZE => nearest-neighbour resample to 8x8:
- * dest(x,y) must equal source(x/2, y/2).
+ * Scaling blits. The source is g2d_ref's 64x48 RGBA image (R = 4x, G = 5y,
+ * B = xorshift noise, A = x ramp) and each case's register programming is what
+ * libg2d submitted on the board (SETUP1 = scale factor, CONTROL, routing).
+ * The expected result is the SHA-256 of the destination surface, as written
+ * by libg2d on an i.MX 95 board (tests/blit/g2d-ref-expected.txt); the
+ * surface starts as 0xcd. Clipping is done by libg2d: the source rectangle,
+ * destination base and sizes already cover only the clipped part.
  */
-static void test_blit_scale(void)
+typedef struct ScaleCase {
+    const char *name;
+    int sx, sy, sw, sh;         /* source rectangle */
+    int ox, oy, w, h;           /* destination rectangle */
+    int surf_w, surf_h;         /* destination surface */
+    uint32_t hf, vf;            /* SETUP1 scale factors */
+    bool hup, vup, vfirst;      /* enlarging per axis, vertical pass first */
+    const char *sha256;         /* board result */
+} ScaleCase;
+
+static const ScaleCase scale_cases[] = {
+    { "up2x", 0, 0, 64, 48, 0, 0, 128, 96, 128, 96, 0x40000, 0x40000,
+      true, true, true,
+      "d50b5b9f4af9a045ba581d2b0049b106551cc121fbcb4d2eaa77d3cf743916aa" },
+    { "down2x", 0, 0, 64, 48, 0, 0, 32, 24, 32, 24, 0x40000, 0x40000,
+      false, false, false,
+      "4f9e7cb5f8d132e5755006032e341708a0b1618479cc0f30d70e20feccb24aae" },
+    { "ratio 40x30", 0, 0, 64, 48, 0, 0, 40, 30, 40, 30, 0x50000, 0x50000,
+      false, false, false,
+      "0471d195a800ff24c37c625d42def497b49a3a301a637d3481147529da3b40d6" },
+    { "crop", 16, 12, 32, 24, 0, 0, 64, 48, 64, 48, 0x40000, 0x40000,
+      true, true, true,
+      "e2e93025f6b0b8da643373fda8ae9a7b96205326a491e5b94c30b30c01a3d081" },
+    { "clip", 6, 6, 41, 28, 10, 10, 60, 40, 96, 72, 0x57777, 0x5999a,
+      true, true, true,
+      "c764a523c48643c227d0cb600381458db239c67b465098bf92a7aea0eb48be49" },
+    { "up 100x75", 0, 0, 64, 48, 0, 0, 100, 75, 100, 75, 0x51eb8, 0x51eb8,
+      true, true, true,
+      "9a8643c6ae590b53c4c1bfd21b98a6bf5eb5d1cdd8101bdf7b86dedb7d7c8a60" },
+    { "up 127x95", 0, 0, 64, 48, 0, 0, 127, 95, 127, 95, 0x40810, 0x40ac7,
+      true, true, true,
+      "077e74a73e2dd28e26f44121ed6616dc541722352af68d5e3a4f0fe9332d82c6" },
+    { "down 21x16", 0, 0, 64, 48, 0, 0, 21, 16, 21, 16, 0x2a000, 0x2aaab,
+      false, false, false,
+      "626b60d36ade304802a7156d83161e30ee0f38838bf63545d323fc30b8cd47bc" },
+    { "down 63x47", 0, 0, 64, 48, 0, 0, 63, 47, 63, 47, 0x7e000, 0x7d555,
+      false, false, false,
+      "02b274bca5b278238de3d2a9f10e4b67dd26d32d3eae7873d14bb3edf0adb60f" },
+    { "down h 50", 0, 0, 64, 48, 0, 0, 50, 48, 50, 48, 0x64000, 0x80000,
+      false, true, false,
+      "4cbeb6fead1dafd5e8affa2faabae4bfb5c83a1e36fbc80d8ec2797dfe5c3a5b" },
+    { "mixed 100x30", 0, 0, 64, 48, 0, 0, 100, 30, 100, 30, 0x51eb8, 0x50000,
+      true, false, true,
+      "a402a52ee3607b140e60e986513dfdadaacefe9e8a64f40e1aa9d6319fb0c0d4" },
+    { "mixed 30x75", 0, 0, 64, 48, 0, 0, 30, 75, 30, 75, 0x3c000, 0x51eb8,
+      false, true, false,
+      "05456e7274220f5bab05dc43942b35ec61779b9c6a62ac564672a5ac0e110fba" },
+    { "crop odd", 5, 3, 33, 26, 7, 9, 80, 61, 96, 72, 0x34ccd, 0x368eb,
+      true, true, true,
+      "6fa6d848de72f5520fabff75413691b97a950d7fd7e6b44b6bc5ee875981353f" },
+};
+
+static void run_scale_case(const ScaleCase *c)
 {
     QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
-    enum { SW = 4, SH = 4, SSTRIDE = SW * BYTESPP };
+    enum { SW = 64, SH = 48, SSTRIDE = SW * BYTESPP };
     uint8_t src[SW * SH * BYTESPP];
-    uint8_t got[W * H * BYTESPP];
-    int x, y;
+    uint8_t *dst = g_malloc(c->surf_w * c->surf_h * BYTESPP);
+    uint32_t rng = 0x1badf00d;
+    uint64_t sbase = SRC_GPA + c->sy * SSTRIDE + c->sx * BYTESPP;
+    uint64_t dbase = DST_GPA + (c->oy * c->surf_w + c->ox) * BYTESPP;
+    g_autofree char *sum = NULL;
 
-    /* source pixel (sx,sy) = bytes {sx, sy, 0xaa, 0xff}, distinct per pixel. */
-    for (y = 0; y < SH; y++) {
-        for (x = 0; x < SW; x++) {
+    for (int y = 0; y < SH; y++) {
+        for (int x = 0; x < SW; x++) {
             uint8_t *p = &src[(y * SW + x) * BYTESPP];
-            p[0] = (uint8_t)x; p[1] = (uint8_t)y; p[2] = 0xaa; p[3] = 0xff;
+
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            p[0] = x * 4;
+            p[1] = y * 5;
+            p[2] = rng & 0xff;
+            p[3] = x * 255 / (SW - 1);
         }
     }
     qtest_memwrite(qts, SRC_GPA, src, sizeof(src));
+    memset(dst, 0xcd, c->surf_w * c->surf_h * BYTESPP);
+    qtest_memwrite(qts, DST_GPA, dst, c->surf_w * c->surf_h * BYTESPP);
 
-    hif_w2(qts, FD9_BASEADDRESS0, (uint32_t)SRC_GPA, (uint32_t)(SRC_GPA >> 32));
+    hif_w2(qts, FD9_BASEADDRESS0, (uint32_t)sbase, (uint32_t)(sbase >> 32));
     hif_w1(qts, FD9_SRCBUFATTR0, ATTR_SRC(SSTRIDE, BPP));
-    hif_w1(qts, FD9_SRCBUFDIM0, DIM(SW, SH));         /* 4x4 source */
-    hif_w1(qts, FD9_FRAMEDIM, DIM(SW, SH));
+    hif_w1(qts, FD9_SRCBUFDIM0, DIM(SW, SH));
+    hif_w1(qts, FD9_FRAMEDIM, DIM(c->sw, c->sh));
     hif_w1(qts, FD9_LAYERPROP0, SRCBUF_ENABLE);
-    set_dst(qts, DST_GPA);                            /* 8x8 dest */
-    hif_w1(qts, HSCALER9_DYN, CLKEN_ON);        /* scaler in the pipeline */
-    hif_w1(qts, VSCALER9_DYN, CLKEN_ON);
-    hif_w1(qts, HSCALER9_CONTROL, SCALER_ON(W));
-    hif_w1(qts, VSCALER9_CONTROL, SCALER_ON(H));
+    hif_w2(qts, STORE9_BASEADDR0, (uint32_t)dbase, (uint32_t)(dbase >> 32));
+    hif_w1(qts, STORE9_DSTATTR0, ATTR_DST(c->surf_w * BYTESPP, BPP));
+    hif_w1(qts, STORE9_DSTDIM, DIM(c->surf_w, c->surf_h));
+    /* The first scaler in the chain takes the source, the second the first */
+    hif_w1(qts, HSCALER9_DYN, CLKEN_ON | (c->vfirst ? LINK_VSCALER9 :
+                                                      LINK_FD9));
+    hif_w1(qts, VSCALER9_DYN, CLKEN_ON | (c->vfirst ? LINK_FD9 :
+                                                      LINK_HSCALER9));
+    hif_w1(qts, HSCALER9_SETUP1, c->hf);
+    hif_w1(qts, VSCALER9_SETUP1, c->vf);
+    hif_w1(qts, HSCALER9_CONTROL, SCALER_CTL(c->w, c->hup));
+    hif_w1(qts, VSCALER9_CONTROL, SCALER_CTL(c->h, c->vup));
     trigger(qts);
 
-    qtest_memread(qts, DST_GPA, got, sizeof(got));
-    for (y = 0; y < H; y++) {
-        for (x = 0; x < W; x++) {
-            uint8_t *p = &got[(y * W + x) * BYTESPP];
-            g_assert_cmphex(p[0], ==, x / 2);        /* nearest src x */
-            g_assert_cmphex(p[1], ==, y / 2);        /* nearest src y */
-            g_assert_cmphex(p[2], ==, 0xaa);
-            g_assert_cmphex(p[3], ==, 0xff);
-        }
-    }
+    qtest_memread(qts, DST_GPA, dst, c->surf_w * c->surf_h * BYTESPP);
+    sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, dst,
+                                      c->surf_w * c->surf_h * BYTESPP);
+    g_test_message("scale case %s", c->name);
+    g_assert_cmpstr(sum, ==, c->sha256);
+    g_free(dst);
     qtest_quit(qts);
+}
+
+/* Enlarge: bilinear on pixel centres; 2x, a clipped part, odd ratios. */
+static void test_blit_scale(void)
+{
+    static const int idx[] = { 0, 3, 4, 5, 6, 12 };
+
+    for (int i = 0; i < ARRAY_SIZE(idx); i++) {
+        run_scale_case(&scale_cases[idx[i]]);
+    }
+}
+
+/* Shrink: box filter over the span, in one and both directions. */
+static void test_blit_scale_down(void)
+{
+    static const int idx[] = { 1, 2, 7, 8, 9 };
+
+    for (int i = 0; i < ARRAY_SIZE(idx); i++) {
+        run_scale_case(&scale_cases[idx[i]]);
+    }
+}
+
+/* Mixed: one axis enlarged, the other shrunk, either pass order. */
+static void test_blit_scale_mixed(void)
+{
+    static const int idx[] = { 10, 11 };
+
+    for (int i = 0; i < ARRAY_SIZE(idx); i++) {
+        run_scale_case(&scale_cases[idx[i]]);
+    }
 }
 
 /*
@@ -1286,6 +1393,8 @@ int main(int argc, char **argv)
     qtest_add_func("imx95/blit/blend", test_blit_blend);
     qtest_add_func("imx95/blit/blend-dst-neutral", test_blit_blend_dst_neutral);
     qtest_add_func("imx95/blit/scale", test_blit_scale);
+    qtest_add_func("imx95/blit/scale_down", test_blit_scale_down);
+    qtest_add_func("imx95/blit/scale_mixed", test_blit_scale_mixed);
     qtest_add_func("imx95/blit/global-alpha", test_blit_global_alpha);
     qtest_add_func("imx95/blit/premultiplied", test_blit_premultiplied);
     qtest_add_func("imx95/blit/mirror", test_blit_mirror);
