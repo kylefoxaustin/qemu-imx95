@@ -12,8 +12,11 @@
  * checks the destination buffer in guest RAM. The register programming follows
  * what libg2d-dpu submits: the blit size is FetchDecode9's frame, a
  * sub-rectangle is addressed through the source / destination base addresses
- * with the buffer dimensions left at the whole buffer, the blit starts on
- * STORE9_TRIGGER.SYNC_TRIGGER and is followed by TRIGGER_SEQUENCE_COMPLETE.
+ * with the buffer dimensions left at the whole buffer. The blit starts on
+ * STORE9_START, after STORE9_TRIGGER.SYNC_TRIGGER has loaded the shadow
+ * registers, and is followed by TRIGGER_SEQUENCE_COMPLETE. The last tests
+ * cover the sequencer itself: status, opcodes, start condition and the Store9
+ * interrupts.
  */
 
 #include "qemu/osdep.h"
@@ -23,8 +26,35 @@
 #define DPU_BASE          0x4b400000ULL
 
 #define CMDSEQ_HIF        0x10000
+#define CMDSEQ_LOCKUNLOCK 0x10180
+#define CMDSEQ_LOCKSTATUS 0x10184
+#define CMDSEQ_BUFSIZE    0x10190
+#define CMDSEQ_CONTROL    0x10198
+#define CMDSEQ_STATUS     0x1019c
+#define COMCTRL_ENABLE0   0x1008
+#define COMCTRL_ENABLE1   0x100c
 #define COMCTRL_PRESET1   0x1018
+#define COMCTRL_CLEAR0    0x1020
+#define COMCTRL_CLEAR1    0x1024
+#define COMCTRL_STATUS0   0x102c
 #define COMCTRL_STATUS1   0x1030
+/* The sequencer reaches the ComCtrl interrupt registers 64 KiB higher too. */
+#define SEQ_CLEAR0        0x11020
+
+/* Store9 events: ComCtrl status bits 0..2; the ComCtrl SW0 event is 54. */
+#define EV_SHDLOAD        (1u << 0)
+#define EV_FRAMECOMPLETE  (1u << 1)
+#define EV_SEQCOMPLETE    (1u << 2)
+#define EV_SW0            54
+#define EV_SW0_BIT        (1u << (EV_SW0 - 32))
+/* SYNC instruction: event id in [7:0], level to wait for in bit 8. */
+#define SYNC(id, level)   (0x20000000u | ((level) << 8) | (id))
+
+#define STATUS_IDLE       0x40000000u
+#define STATUS_FIFOEMPTY  0x01000000u
+#define STATUS_SPACE      0x0001ffffu
+
+#define IRQSTEER_BASE     0x4b0b0000ULL
 
 #define FD9_BASEADDRESS0  0x90028
 #define FD9_SRCBUFATTR0   0x90038
@@ -93,6 +123,9 @@
 #define STORE9_CCBITS     0xe005c
 #define STORE9_CCSHIFT    0xe0060
 #define STORE9_TRIGGER    0xe1014
+#define STORE9_START      0xe0068
+#define STORE9_STATIC     0xe1008
+#define SYNC_MODE_AUTO    0x100
 #define STORE9_SRCSEL     0xe100c
 #define SRCSEL_FETCHROT9  0x05
 #define SYNC_TRIGGER      0x01          /* starts the blit */
@@ -167,12 +200,20 @@ static void hif_w2(QTestState *qts, uint32_t off, uint32_t v0, uint32_t v1)
     hif(qts, v1);
 }
 
-/* Start the blit, then signal the end of the sequence, as libg2d does. */
+/*
+ * Start the blit and signal the end of the sequence, as libg2d does: trigger
+ * the synchronizer, start the frame, wait for the shadow load and clear it,
+ * then request and wait for the sequence complete event and clear that.
+ */
 static void trigger(QTestState *qts)
 {
     hif_w1(qts, STORE9_TRIGGER, SYNC_TRIGGER);
-    hif(qts, 0x20000102);                        /* SEQCOMPLETE_SYNC (no-op) */
+    hif_w1(qts, STORE9_START, 1);
+    hif(qts, SYNC(0, 1));
+    hif_w1(qts, SEQ_CLEAR0, EV_SHDLOAD);
     hif_w1(qts, STORE9_TRIGGER, SEQ_COMPLETE);
+    hif(qts, SYNC(2, 1));
+    hif_w1(qts, SEQ_CLEAR0, EV_SEQCOMPLETE);
 }
 
 /* Store9 destination at @gpa, a W x H buffer with the given stride. */
@@ -989,6 +1030,251 @@ static void test_blit_rotate(void)
     qtest_quit(qts);
 }
 
+static uint32_t dpu_rd(QTestState *qts, uint32_t off)
+{
+    return qtest_readl(qts, DPU_BASE + off);
+}
+
+static void dpu_wr(QTestState *qts, uint32_t off, uint32_t val)
+{
+    qtest_writel(qts, DPU_BASE + off, val);
+}
+
+/* Registers the sequencer tests write; any plain configuration word will do. */
+#define SCRATCH           FD9_CONSTCOLOR0
+#define SCRATCH2          0xa0010
+
+/*
+ * STATUS: the reset value, the FIFO space following BUFFERSIZE, a sequencer
+ * stalled on a SYNC (not idle, words queue up and the space shrinks), the
+ * release of the stall by the event, and CONTROL clearing a stalled sequencer.
+ */
+static void test_cmdseq_status(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS), ==, 0x41000080);
+
+    /* 64 KiB, as the driver programs it: 16384 words */
+    dpu_wr(qts, CMDSEQ_BUFSIZE, 0x4000);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS), ==,
+                    STATUS_IDLE | STATUS_FIFOEMPTY | 0x4000);
+
+    /* Wait for SW0: nothing presets it, so the sequencer stalls */
+    hif(qts, SYNC(EV_SW0, 1));
+    hif_w1(qts, SCRATCH, 0x1234);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS), ==, 0x4000 - 3);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH), ==, 0);
+
+    /* The event releases it and the queued write runs */
+    dpu_wr(qts, COMCTRL_PRESET1, EV_SW0_BIT);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH), ==, 0x1234);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS), ==,
+                    STATUS_IDLE | STATUS_FIFOEMPTY | 0x4000);
+    /* a SYNC for a level 0 passes once the status is cleared */
+    hif(qts, SYNC(EV_SW0, 0));
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==, 0);
+    dpu_wr(qts, COMCTRL_CLEAR1, EV_SW0_BIT);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==, STATUS_IDLE);
+
+    /* CONTROL.CLEAR throws away what a stalled sequencer holds */
+    hif(qts, SYNC(EV_SW0, 1));
+    hif_w1(qts, SCRATCH, 0x5678);
+    dpu_wr(qts, CMDSEQ_CONTROL, 1u << 4);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS), ==,
+                    STATUS_IDLE | STATUS_FIFOEMPTY | 0x4000);
+    dpu_wr(qts, COMCTRL_PRESET1, EV_SW0_BIT);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH), ==, 0x1234);
+    qtest_quit(qts);
+}
+
+/* LockUnlock: a lock key blocks writes to the sequencer registers. */
+static void test_cmdseq_lock(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_LOCKSTATUS), ==, 0);
+    dpu_wr(qts, CMDSEQ_LOCKUNLOCK, 0x5651f763);         /* lock */
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_LOCKSTATUS), ==, 1);
+    dpu_wr(qts, CMDSEQ_BUFSIZE, 0x4000);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_BUFSIZE), ==, 0x80);
+    dpu_wr(qts, CMDSEQ_LOCKUNLOCK, 0x691db936);         /* unlock */
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_LOCKSTATUS), ==, 0);
+    dpu_wr(qts, CMDSEQ_BUFSIZE, 0x4000);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_BUFSIZE), ==, 0x4000);
+    qtest_quit(qts);
+}
+
+/*
+ * WRITE with the destination fixed, COPY from memory, CCOPY between
+ * registers, NOP, and a CALLed list in memory that ends with RET (the
+ * words after the CALL run once it returns).
+ */
+static void test_cmdseq_opcodes(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    uint32_t list[] = {
+        cpu_to_le32(0x14000001), cpu_to_le32(SCRATCH + 0x1c),
+        cpu_to_le32(0xcafe0001), cpu_to_le32(0x10000000),
+    };
+    uint32_t data[] = {
+        cpu_to_le32(0x11111111), cpu_to_le32(0x22222222),
+        cpu_to_le32(0x33333333),
+    };
+
+    /* WRITE 3 words with the destination fixed: the last one stays */
+    hif(qts, 0x16000003);
+    hif(qts, SCRATCH);
+    hif(qts, 1);
+    hif(qts, 2);
+    hif(qts, 3);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH), ==, 3);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH + 4), ==, 0);
+
+    /* COPY 3 words from memory to consecutive registers */
+    qtest_memwrite(qts, SRC_GPA, data, sizeof(data));
+    hif(qts, 0x08000003);
+    hif(qts, (uint32_t)SRC_GPA);
+    hif(qts, SCRATCH);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH), ==, 0x11111111);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH + 4), ==, 0x22222222);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH + 8), ==, 0x33333333);
+
+    /* CCOPY 2 registers, and CCOPY with a fixed destination */
+    hif(qts, 0x28000002);
+    hif(qts, SCRATCH + 4);
+    hif(qts, SCRATCH2);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH2), ==, 0x22222222);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH2 + 4), ==, 0x33333333);
+    hif(qts, 0x2a000002);
+    hif(qts, SCRATCH);
+    hif(qts, SCRATCH2 + 8);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH2 + 8), ==, 0x22222222);
+
+    /* NOP, then CALL a list that writes a register and returns */
+    qtest_memwrite(qts, DST_GPA, list, sizeof(list));
+    hif(qts, 0x00000100);
+    hif(qts, 0x0c000000);
+    hif(qts, (uint32_t)DST_GPA);
+    hif_w1(qts, SCRATCH + 0x20, 0xcafe0002);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH + 0x1c), ==, 0xcafe0001);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH + 0x20), ==, 0xcafe0002);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==, STATUS_IDLE);
+    qtest_quit(qts);
+}
+
+/* Route a displaymix irqsteer input to the status register and read it. */
+static void irqsteer_unmask(QTestState *qts, int line)
+{
+    /* register order is reversed: line 0..31 is in the last register */
+    qtest_writel(qts, IRQSTEER_BASE + 0x4 + 4 * (16 - line / 32 - 1),
+                 0xffffffff);
+}
+
+static uint32_t irqsteer_status(QTestState *qts, int line)
+{
+    return qtest_readl(qts, IRQSTEER_BASE + 0x84 + 4 * (16 - line / 32 - 1));
+}
+
+/*
+ * The Store9 events raise irqsteer inputs 448..450 (shadow load, frame
+ * complete, sequence complete) through the ComCtrl enable bits and stay
+ * asserted until cleared; the SW events use inputs 1..4.
+ */
+static void test_blit_store9_irq(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+
+    irqsteer_unmask(qts, 448);
+    irqsteer_unmask(qts, 1);
+    set_dst(qts, DST_GPA);
+    hif_w1(qts, FD9_LAYERPROP0, 0);
+    hif_w1(qts, FD9_CONSTCOLOR0, 0x11223344);
+    hif_w1(qts, FD9_FRAMEDIM, DIM(W, H));
+
+    /* the events set their status, but without the enable no line rises */
+    hif_w1(qts, STORE9_TRIGGER, SYNC_TRIGGER);
+    hif_w1(qts, STORE9_START, 1);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==,
+                    EV_SHDLOAD | EV_FRAMECOMPLETE);
+    g_assert_cmphex(irqsteer_status(qts, 448), ==, 0);
+
+    dpu_wr(qts, COMCTRL_ENABLE0, EV_SHDLOAD | EV_FRAMECOMPLETE |
+                                 EV_SEQCOMPLETE);
+    g_assert_cmphex(irqsteer_status(qts, 448), ==, 3);
+    hif_w1(qts, STORE9_TRIGGER, SEQ_COMPLETE);
+    g_assert_cmphex(irqsteer_status(qts, 448), ==, 7);
+
+    /* CLEAR through the sequencer's alias drops them one by one */
+    hif_w1(qts, SEQ_CLEAR0, EV_SHDLOAD);
+    g_assert_cmphex(irqsteer_status(qts, 448), ==, 6);
+    dpu_wr(qts, COMCTRL_CLEAR0, EV_FRAMECOMPLETE | EV_SEQCOMPLETE);
+    g_assert_cmphex(irqsteer_status(qts, 448), ==, 0);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==, 0);
+
+    /* SW0 follows its enable bit in bank 1, like the driver's fence */
+    hif_w1(qts, COMCTRL_PRESET1, EV_SW0_BIT);
+    g_assert_cmphex(irqsteer_status(qts, 1) & (1u << 1), ==, 0);
+    dpu_wr(qts, COMCTRL_ENABLE1, EV_SW0_BIT);
+    g_assert_cmphex(irqsteer_status(qts, 1) & (1u << 1), ==, 1u << 1);
+    dpu_wr(qts, COMCTRL_CLEAR1, EV_SW0_BIT);
+    g_assert_cmphex(irqsteer_status(qts, 1) & (1u << 1), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * STORE9_START starts the frame; the trigger alone only readies the shadow
+ * load. In SINGLE mode (the default) a START without a trigger runs the frame
+ * with no shadow load; in AUTO mode every START loads the shadows.
+ */
+static void test_blit_start_condition(void)
+{
+    QTestState *qts = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    uint32_t px[W * H];
+    int i;
+
+    for (i = 0; i < W * H; i++) {
+        px[i] = cpu_to_le32(0xdeadbeef);
+    }
+    qtest_memwrite(qts, DST_GPA, px, sizeof(px));
+    set_dst(qts, DST_GPA);
+    hif_w1(qts, FD9_LAYERPROP0, 0);
+    hif_w1(qts, FD9_CONSTCOLOR0, 0x11223344);
+    hif_w1(qts, FD9_FRAMEDIM, DIM(W, H));
+
+    /* trigger alone: nothing runs */
+    hif_w1(qts, STORE9_TRIGGER, SYNC_TRIGGER);
+    qtest_memread(qts, DST_GPA, px, sizeof(px));
+    g_assert_cmphex(le32_to_cpu(px[0]), ==, 0xdeadbeef);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==, 0);
+
+    /* START after it: shadow load, the frame, frame complete */
+    hif_w1(qts, STORE9_START, 1);
+    qtest_memread(qts, DST_GPA, px, sizeof(px));
+    g_assert_cmphex(le32_to_cpu(px[0]), ==, 0x44332211);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==,
+                    EV_SHDLOAD | EV_FRAMECOMPLETE);
+    dpu_wr(qts, COMCTRL_CLEAR0, 7);
+
+    /* SINGLE mode, no trigger: the frame runs without a shadow load */
+    for (i = 0; i < W * H; i++) {
+        px[i] = cpu_to_le32(0xdeadbeef);
+    }
+    qtest_memwrite(qts, DST_GPA, px, sizeof(px));
+    hif_w1(qts, STORE9_START, 1);
+    qtest_memread(qts, DST_GPA, px, sizeof(px));
+    g_assert_cmphex(le32_to_cpu(px[0]), ==, 0x44332211);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==, EV_FRAMECOMPLETE);
+    dpu_wr(qts, COMCTRL_CLEAR0, 7);
+
+    /* AUTO mode: every START loads the shadows */
+    hif_w1(qts, STORE9_STATIC, SYNC_MODE_AUTO);
+    hif_w1(qts, STORE9_START, 1);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==,
+                    EV_SHDLOAD | EV_FRAMECOMPLETE);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1011,5 +1297,10 @@ int main(int argc, char **argv)
     qtest_add_func("imx95/blit/yuv-nv12-src", test_blit_yuv_nv12_src);
     qtest_add_func("imx95/blit/yuv-nv12-dst", test_blit_yuv_nv12_dst);
     qtest_add_func("imx95/blit/yuv-packed-dst", test_blit_yuv_packed_dst);
+    qtest_add_func("imx95/blit/cmdseq-status", test_cmdseq_status);
+    qtest_add_func("imx95/blit/cmdseq-lock", test_cmdseq_lock);
+    qtest_add_func("imx95/blit/cmdseq-opcodes", test_cmdseq_opcodes);
+    qtest_add_func("imx95/blit/store9-irq", test_blit_store9_irq);
+    qtest_add_func("imx95/blit/start-condition", test_blit_start_condition);
     return g_test_run();
 }

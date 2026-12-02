@@ -9,7 +9,7 @@
 Input is the QEMU stderr log of a run with IMX95_DPU_TRACE=1 (see
 hw/misc/imx95_dpu.c).  The "imx95-dpu: HIF wr [off] = val" lines are the
 blit-register writes made by the command sequencer; a blit starts on a write
-to PIXENGCFG_STORE9_TRIGGER (0xe1014) with bit 0 set.  The model's own
+to STORE9_START (0xe0068) with bit 0 set.  The model's own
 "imx95-dpu: blit ..." lines are attached to the blit they follow.
 
 Examples:
@@ -26,7 +26,7 @@ import argparse
 import re
 import sys
 
-TRIGGER = 0xE1014
+START = 0xE0068
 
 UNITS = [
     ("fd9", "FETCHDECODE9"), ("fr9", "FETCHROT9"), ("fe9", "FETCHECO9"),
@@ -304,7 +304,7 @@ def main():
             if m:
                 off, val = int(m.group(1), 16), int(m.group(2), 16)
                 regs[off] = val
-                if off == TRIGGER and (val & 1):
+                if off == START and (val & 1):
                     if cur is not None:
                         emit(cur, args)
                     n += 1

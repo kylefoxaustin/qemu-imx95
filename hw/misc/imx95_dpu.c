@@ -168,11 +168,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define SC_CONTROL        0x14
 #define SC_OUTPUT_SIZE(v) ((((v) >> 16) & 0x3fff) + 1)
 
-/* blit-engine command-sequencer status (probe-time poll) */
-#define DPU_CMDSEQ_STATUS           0x1019c
-#define DPU_CMDSEQ_STATUS_IDLE      0x40000000u
-#define DPU_CMDSEQ_STATUS_FIFOSPACE 0x0001ffffu
-
 /*
  * Stream-0 display interrupt-status block (dpu95-core.c: disp_irq0_reg =
  * dpu_base + 0x381000). Register n covers IRQs [n*32, n*32+32); the four
@@ -233,32 +228,114 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
  * 2D Blit engine register map (dpu95-blit-registers.h). All offsets are within
  * the same 4 MiB DPU window. The Command Sequencer's HIF (host interface) is a
  * FIFO command port: userspace pushes a word stream the sequencer executes.
- *   - opcode top byte 0x14 => "write N words": next word is the target byte
- *     offset, followed by N values written to offset, offset+4, ... ;
- *   - opcode top byte 0x20 => sync/wait (e.g. SEQCOMPLETE_SYNC 0x20000102).
- * The program ends by writing PIXENGCFG_STORE9_TRIGGER (runs the blit) then a
- * ComCtrl SW-interrupt preset that signals the driver's completion fence.
+ * The instruction set is in the i.MX 8QM RM (same IP family), 15.7.3.4.5.3;
+ * bits [31:26] of the first word select the instruction:
+ *   - 0x00 NOP (c24 wait cycles), 0x08 COPY (memory -> registers),
+ *     0x0c CALL (run a command list from memory), 0x10 RET,
+ *     0x14 WRITE (c24 values to registers), 0x20 SYNC (wait for an event),
+ *     0x28 CCOPY (registers -> registers);
+ *   - bit 25 ("fix") of COPY, WRITE and CCOPY keeps the destination fixed;
+ *   - WRITE: next word is the target byte offset, then c24 values; COPY and
+ *     CCOPY: a source and a destination word; CALL: an address word.
+ * The program ends by writing PIXENGCFG_STORE9_TRIGGER (sequence complete)
+ * then a ComCtrl SW-interrupt preset that signals the driver's completion
+ * fence.
  */
 #define BLIT_CMDSEQ_HIF          0x10000   /* FIFO command port */
-#define BLIT_HIF_OP_WRITE        0x14
-#define BLIT_HIF_OP_SYNC         0x20
+#define BLIT_CMDSEQ_HIF_END      0x10100   /* the port is 64 aliased words */
+#define BLIT_HIF_OP(w)           ((w) >> 26)
+#define BLIT_HIF_OP_NOP          0x00
+#define BLIT_HIF_OP_COPY         0x02
+#define BLIT_HIF_OP_CALL         0x03
+#define BLIT_HIF_OP_RET          0x04
+#define BLIT_HIF_OP_WRITE        0x05
+#define BLIT_HIF_OP_SYNC         0x08
+#define BLIT_HIF_OP_CCOPY        0x0a
+#define BLIT_HIF_FIX             (1u << 25)
+#define BLIT_HIF_C24(w)          ((w) & 0xffffff)
+#define BLIT_SYNC_ID(w)          ((w) & 0xff)
+#define BLIT_SYNC_LEVEL(w)       (((w) >> 8) & 1)
 
-/* ComCtrl interrupt block (blit completion path; STATUS1 carries the SW IRQs) */
-#define BLIT_COMCTRL_INTPRESET0  0x1014
-#define BLIT_COMCTRL_INTPRESET1  0x1018
-#define BLIT_COMCTRL_INTCLEAR0   0x1020
-#define BLIT_COMCTRL_INTCLEAR1   0x1024
-#define BLIT_COMCTRL_INTSTATUS0  0x102c
-#define BLIT_COMCTRL_INTSTATUS1  0x1030
 /*
- * ComCtrl SW interrupts SW0..3 are DPU internal IRQs 54..57 (dpu95.h); in the
- * second 32-bit status word (STATUS1) they are bits 54&0x1f..57&0x1f = 22..25.
- * The cmdseq fires one (INTERRUPTPRESET1) when a blit completes; the dpu95-blit
- * ISR signals the driver's fence. Each maps to a displaymix-irqsteer input line
- * (dtsi dpu interrupts: comctrl_sw0..3 -> lines 1..4).
+ * Command sequencer control registers (8QM RM 15.7.3.5.1.24 - 15.7.3.5.1.35;
+ * the i.MX 95 block adds BUFFERADDRESSMSB, so the registers after it sit four
+ * bytes higher than in the 8QM).
  */
+#define BLIT_CMDSEQ_LOCKUNLOCKHIF   0x10100
+#define BLIT_CMDSEQ_LOCKSTATUSHIF   0x10104
+#define BLIT_CMDSEQ_LOCKUNLOCK      0x10180
+#define BLIT_CMDSEQ_LOCKSTATUS      0x10184
+#define BLIT_CMDSEQ_BUFFERADDRESS   0x10188
+#define BLIT_CMDSEQ_BUFFERADDRMSB   0x1018c
+#define BLIT_CMDSEQ_BUFFERSIZE      0x10190
+#define BLIT_CMDSEQ_WATERMARK       0x10194
+#define BLIT_CMDSEQ_CONTROL         0x10198
+#define BLIT_CMDSEQ_STATUS          0x1019c
+#define BLIT_CMDSEQ_PREFETCHEND     0x101a4
+#define BLIT_CMDSEQ_LAST            0x101a4
+
+#define BLIT_CMDSEQ_CTRL_CLRAXIW    (1u << 0)
+#define BLIT_CMDSEQ_CTRL_CLRRBUF    (1u << 2)
+#define BLIT_CMDSEQ_CTRL_CLRCMDBUF  (1u << 3)
+#define BLIT_CMDSEQ_CTRL_CLEAR      (1u << 4)
+
+#define BLIT_CMDSEQ_ST_IDLE         (1u << 30)
+#define BLIT_CMDSEQ_ST_FIFOFULL     (1u << 25)
+#define BLIT_CMDSEQ_ST_FIFOEMPTY    (1u << 24)
+#define BLIT_CMDSEQ_ST_SPACE_MASK   0x1ffffu
+
+/* BUFFERSIZE: the field is [15:3] in units of 32 bytes (8 words) */
+#define BLIT_CMDSEQ_SIZE_WORDS(v)   ((v) & 0xfff8u)
+#define BLIT_CMDSEQ_SIZE_RESET      0x80u            /* 512 bytes */
+#define BLIT_CMDSEQ_WATERMARK_RESET 0x00600020u
+
+/* Protection keys of all lockable address blocks (8QM RM 15.7.3.4.1.3) */
+#define BLIT_KEY_LOCK               0x5651f763u
+#define BLIT_KEY_UNLOCK             0x691db936u
+#define BLIT_KEY_PRIVILEGE          0xaee95cdcu
+#define BLIT_KEY_UNPRIVILEGE        0xb5e2466eu
+#define BLIT_KEY_FREEZE             0xfbe8b1e6u
+#define BLIT_LOCK_MAX               15
+#define BLIT_LOCK_MAIN              0
+#define BLIT_LOCK_HIF               1
+
+/*
+ * Words the sequencer can hold while it is stalled, and the depth of nested
+ * CALLs and words a CALLed list may run before the model gives up on it.
+ */
+#define BLIT_CS_QUEUE_MAX        0x10000
+#define BLIT_CS_CALL_DEPTH       4
+#define BLIT_CS_CALL_WORDS       (1u << 20)
+
+/*
+ * ComCtrl interrupt block (blit completion path). It has one 32-bit register
+ * per bank n of 32 events: ENABLE, PRESET, CLEAR and STATUS. The event
+ * numbers are the dpu95 driver's enum dpu95_irq; a SYNC instruction names
+ * them as well (8QM RM 15.7.3.4.1.1, 15.7.3.4.5.3.7).
+ */
+#define BLIT_COMCTRL_INTENABLE(n) (0x1008 + 4 * (n))
+#define BLIT_COMCTRL_INTPRESET(n) (0x1014 + 4 * (n))
+#define BLIT_COMCTRL_INTCLEAR(n)  (0x1020 + 4 * (n))
+#define BLIT_COMCTRL_INTSTATUS(n) (0x102c + 4 * (n))
+#define BLIT_COMCTRL_BANKS        3
+#define BLIT_COMCTRL_EVENTS       86
+/*
+ * The command sequencer sees the ComCtrl interrupt registers a second time,
+ * 64 KiB higher: the driver clears events through 0x11020.
+ */
+#define BLIT_COMCTRL_SEQ_ALIAS    0x11000
+#define BLIT_COMCTRL_SEQ_ALIAS_END 0x12000
+/*
+ * Store9 events: 0 shadow load, 1 frame complete, 2 sequence complete. Their
+ * displaymix irqsteer inputs are 448..450 (dtsi dpu interrupts); the ComCtrl
+ * SW events 54..57 sit in bank 1, bits 22..25, and use irqsteer inputs 1..4.
+ */
+#define BLIT_EV_STORE9_SHDLOAD   0
+#define BLIT_EV_STORE9_FRAMECOMP 1
+#define BLIT_EV_STORE9_SEQCOMP   2
 #define BLIT_SW0_BIT             22
 #define DPU_NUM_BLIT_IRQ         4
+#define DPU_NUM_STORE9_IRQ       3
 
 /* FetchDecode9 — blit source 0 (sub-block 0x90000) */
 #define BLIT_FD9_BASEADDRESS0    0x90028
@@ -367,12 +444,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95DPUState, IMX95_DPU)
 #define BLIT_STORE9_CCBITS          0xe005c   /* component widths */
 #define BLIT_STORE9_CCSHIFT         0xe0060   /* component bit positions */
 /*
- * PIXENGCFG_STORE9_TRIGGER: SYNC_TRIGGER [0] starts the blit; libg2d writes
- * TRIGGER_SEQUENCE_COMPLETE [4] after it (and in command lists that hold no
- * blit), and that write must not run the blit again.
+ * STORE9_START [0] starts a frame (8QM RM 15.7.3.4.3.1 and the Store9 Start
+ * register). PIXENGCFG_STORE9_TRIGGER SYNC_TRIGGER [0] only starts the
+ * synchronizer that reconfigures the pipeline and loads the shadow registers
+ * for the next start (15.7.3.4.3.2.2): in SINGLE mode (STATIC SYNC_MODE [8]
+ * clear) after an explicit trigger, in AUTO mode on every start. SEQ_COMPLETE
+ * [4] requests a sequence complete event once the pipeline is empty.
  */
 #define BLIT_STORE9_TRIGGER         0xe1014
 #define BLIT_STORE9_SYNC_TRIGGER    (1u << 0)
+#define BLIT_STORE9_SEQ_COMPLETE    (1u << 4)
+#define BLIT_STORE9_START           0xe0068   /* bit 0 starts a frame */
+#define BLIT_PIXENGCFG_STORE9_STATIC 0xe1008
+#define BLIT_STORE9_SYNC_MODE_AUTO  (1u << 8)
+#define BLIT_STORE9_STATIC_RESET    0x00800010u
 /*
  * YUV buffers. A YUV source goes through FetchDecode9 (LAYERPROPERTY
  * YUVCONVERSIONMODE [18:17] set), which converts it to RGB; the colour-space
@@ -466,9 +551,36 @@ struct IMX95DPUState {
     uint32_t hif_count;         /* words still to consume for a write opcode */
     uint32_t hif_off;           /* current target offset for the burst write */
     bool     hif_have_off;      /* next HIF word is the target offset */
-    uint32_t comctrl_status0;
+    uint32_t comctrl_status0;   /* Store9 events live here */
     uint32_t comctrl_status1;   /* SW interrupts (blit completion) live here */
     qemu_irq comctrl_irq[DPU_NUM_BLIT_IRQ];   /* -> irqsteer lines 1..4 */
+
+    /* Store9 events -> irqsteer lines 448..450 */
+    qemu_irq store9_irq[DPU_NUM_STORE9_IRQ];
+    uint32_t comctrl_status2;
+    bool store9_sync_pending;   /* SYNC_TRIGGER seen, no START since */
+
+    /*
+     * Command sequencer. Words pushed to the HIF wait in cs_queue while the
+     * sequencer is stalled on a SYNC; cs_opw/cs_arg/cs_args_left hold an
+     * instruction whose operand words are still arriving (WRITE uses
+     * hif_have_off, hif_off and hif_count). A CALLed list is read from guest
+     * memory through cs_pc[cs_depth - 1] until its RET.
+     */
+    uint32_t *cs_queue;
+    uint32_t cs_queue_count;
+    uint32_t cs_opw;
+    uint32_t cs_args_left;
+    uint32_t cs_arg[2];
+    bool     cs_fix;            /* WRITE in progress keeps its destination */
+    bool     cs_wait;           /* stalled on a SYNC ... */
+    uint32_t cs_wait_word;      /* ... this one */
+    uint32_t cs_depth;
+    uint32_t cs_pc[BLIT_CS_CALL_DEPTH];
+    bool     cs_running;        /* executor active (not migrated) */
+    uint8_t  cs_lock_cnt[2];    /* unlock counters, main and HIF block */
+    bool     cs_lock_priv[2];
+    bool     cs_lock_freeze[2];
 };
 
 /* Drive each modelled source's irqsteer line from (status & enable). */
@@ -2081,101 +2193,512 @@ static void imx95_blit_run(IMX95DPUState *s)
     }
 }
 
-/* Drive the four ComCtrl SW-interrupt irqsteer lines from STATUS1. */
+/*
+ * ComCtrl event banks. Bank n holds events 32n..32n+31; the last bank has
+ * BLIT_COMCTRL_EVENTS - 64 of them.
+ */
+static uint32_t *imx95_blit_status(IMX95DPUState *s, unsigned bank)
+{
+    switch (bank) {
+    case 0:
+        return &s->comctrl_status0;
+    case 1:
+        return &s->comctrl_status1;
+    default:
+        return &s->comctrl_status2;
+    }
+}
+
+static uint32_t imx95_blit_bank_mask(unsigned bank)
+{
+    return bank == BLIT_COMCTRL_BANKS - 1 ?
+           MAKE_64BIT_MASK(0, BLIT_COMCTRL_EVENTS - 32 * bank) : UINT32_MAX;
+}
+
+/*
+ * Drive the ComCtrl interrupt lines: each is an event's status ANDed with its
+ * enable bit (the SYNC instruction ignores the enable, 8QM RM 15.7.3.4.5.3.7).
+ * The four SW events go to irqsteer inputs 1..4, Store9's three to 448..450.
+ */
 static void imx95_blit_update_irq(IMX95DPUState *s)
 {
+    uint32_t act0 = s->comctrl_status0 & dpu_r(s, BLIT_COMCTRL_INTENABLE(0));
+    uint32_t act1 = s->comctrl_status1 & dpu_r(s, BLIT_COMCTRL_INTENABLE(1));
+
     for (int i = 0; i < DPU_NUM_BLIT_IRQ; i++) {
-        qemu_set_irq(s->comctrl_irq[i],
-                     !!(s->comctrl_status1 & (1u << (BLIT_SW0_BIT + i))));
+        qemu_set_irq(s->comctrl_irq[i], !!(act1 & (1u << (BLIT_SW0_BIT + i))));
+    }
+    for (int i = 0; i < DPU_NUM_STORE9_IRQ; i++) {
+        qemu_set_irq(s->store9_irq[i], !!(act0 & (1u << i)));
+    }
+}
+
+static bool imx95_blit_event_level(IMX95DPUState *s, unsigned id)
+{
+    return (*imx95_blit_status(s, id / 32) >> (id % 32)) & 1;
+}
+
+static void imx95_blit_cs_kick(IMX95DPUState *s);
+static void imx95_blit_reg_write(IMX95DPUState *s, hwaddr off, uint32_t val);
+static uint64_t imx95_dpu_read(void *opaque, hwaddr off, unsigned size);
+
+/* Set an event's status (a hardware event or a PRESET write). */
+static void imx95_blit_event_set(IMX95DPUState *s, unsigned id)
+{
+    *imx95_blit_status(s, id / 32) |= 1u << (id % 32);
+    imx95_blit_update_irq(s);
+    imx95_blit_cs_kick(s);
+}
+
+/* Words the command FIFO holds: the buffer size, as far as it is modelled. */
+static uint32_t imx95_blit_cs_capacity(IMX95DPUState *s)
+{
+    uint32_t words = BLIT_CMDSEQ_SIZE_WORDS(dpu_r(s, BLIT_CMDSEQ_BUFFERSIZE));
+
+    /* a field of 0 stands for the largest buffer */
+    return words ? MIN(words, BLIT_CS_QUEUE_MAX) : BLIT_CS_QUEUE_MAX;
+}
+
+static bool imx95_blit_cs_idle(IMX95DPUState *s)
+{
+    return !s->cs_wait && !s->cs_queue_count && !s->cs_depth;
+}
+
+static uint32_t imx95_blit_cs_status(IMX95DPUState *s)
+{
+    uint32_t space = imx95_blit_cs_capacity(s) - s->cs_queue_count;
+    uint32_t v = space & BLIT_CMDSEQ_ST_SPACE_MASK;
+
+    if (imx95_blit_cs_idle(s)) {
+        v |= BLIT_CMDSEQ_ST_IDLE;
+    }
+    if (!s->cs_queue_count) {
+        v |= BLIT_CMDSEQ_ST_FIFOEMPTY;
+    }
+    if (!space) {
+        v |= BLIT_CMDSEQ_ST_FIFOFULL;
+    }
+    return v;
+}
+
+/* Drop the instruction in flight: the decoder is back at an instruction. */
+static void imx95_blit_cs_decoder_reset(IMX95DPUState *s)
+{
+    s->hif_count = 0;
+    s->hif_have_off = false;
+    s->cs_opw = 0;
+    s->cs_args_left = 0;
+    s->cs_fix = false;
+}
+
+/* Read a command word the sequencer fetches from system memory. */
+static bool imx95_blit_cs_ldl(IMX95DPUState *s, uint32_t addr, uint32_t *val)
+{
+    hwaddr a = ((hwaddr)(dpu_r(s, BLIT_CMDSEQ_BUFFERADDRMSB) & 0xff) << 32) |
+               addr;
+    MemTxResult res;
+
+    *val = address_space_ldl_le(&address_space_memory, a,
+                                MEMTXATTRS_UNSPECIFIED, &res);
+    return res == MEMTX_OK;
+}
+
+/* An instruction's operand words have all arrived: execute it. */
+static void imx95_blit_cs_operands_done(IMX95DPUState *s)
+{
+    uint32_t w = s->cs_opw;
+    uint32_t cnt = BLIT_HIF_C24(w);
+    uint32_t inc = (w & BLIT_HIF_FIX) ? 0 : 4;
+    uint32_t src = s->cs_arg[0] & ~3u;
+    uint32_t dst = s->cs_arg[1] & ~3u;
+    uint32_t v;
+
+    s->cs_opw = 0;
+    switch (BLIT_HIF_OP(w)) {
+    case BLIT_HIF_OP_CALL:
+        if (s->cs_depth >= BLIT_CS_CALL_DEPTH) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "imx95-dpu: command list calls nested too deep\n");
+        } else {
+            s->cs_pc[s->cs_depth++] = src;
+        }
+        break;
+    case BLIT_HIF_OP_COPY:
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (!imx95_blit_cs_ldl(s, src + 4 * i, &v)) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "imx95-dpu: COPY source 0x%x unreadable\n",
+                              src + 4 * i);
+                break;
+            }
+            imx95_blit_reg_write(s, dst + inc * i, v);
+        }
+        break;
+    case BLIT_HIF_OP_CCOPY:
+        for (uint32_t i = 0; i < cnt; i++) {
+            v = imx95_dpu_read(s, (src + 4 * i) & (IMX95_DPU_REG_SIZE - 4), 4);
+            imx95_blit_reg_write(s, dst + inc * i, v);
+        }
+        break;
+    }
+}
+
+/* Feed one word to the sequencer's instruction decoder. */
+static void imx95_blit_cs_word(IMX95DPUState *s, uint32_t word)
+{
+    if (s->hif_have_off) {
+        s->hif_off = word;                  /* WRITE target byte offset */
+        s->hif_have_off = false;
+        if (!s->hif_count) {
+            s->cs_fix = false;
+        }
+        return;
+    }
+    if (s->hif_count) {
+        if (s->trace) {
+            qemu_log("imx95-dpu: HIF wr [0x%05x] = 0x%08x\n",
+                     (unsigned)s->hif_off, word);
+        }
+        imx95_blit_reg_write(s, s->hif_off, word);
+        if (!s->cs_fix) {
+            s->hif_off += 4;
+        }
+        if (!--s->hif_count) {
+            s->cs_fix = false;
+        }
+        return;
+    }
+    if (s->cs_args_left) {
+        unsigned total = BLIT_HIF_OP(s->cs_opw) == BLIT_HIF_OP_CALL ? 1 : 2;
+
+        s->cs_arg[total - s->cs_args_left] = word;
+        if (!--s->cs_args_left) {
+            imx95_blit_cs_operands_done(s);
+        }
+        return;
+    }
+
+    if (s->trace) {
+        qemu_log("imx95-dpu: HIF op 0x%08x\n", word);
+    }
+    switch (BLIT_HIF_OP(word)) {
+    case BLIT_HIF_OP_NOP:
+        break;          /* its wait cycles are not modelled */
+    case BLIT_HIF_OP_WRITE:
+        s->hif_count = BLIT_HIF_C24(word);  /* N values follow the offset */
+        s->hif_have_off = true;
+        s->cs_fix = word & BLIT_HIF_FIX;
+        break;
+    case BLIT_HIF_OP_COPY:
+    case BLIT_HIF_OP_CCOPY:
+        s->cs_opw = word;
+        s->cs_args_left = 2;
+        break;
+    case BLIT_HIF_OP_CALL:
+        s->cs_opw = word;
+        s->cs_args_left = 1;
+        break;
+    case BLIT_HIF_OP_RET:
+        if (s->cs_depth) {
+            s->cs_depth--;
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "imx95-dpu: RET outside a called command list\n");
+        }
+        break;
+    case BLIT_HIF_OP_SYNC:
+        if (BLIT_SYNC_ID(word) >= BLIT_COMCTRL_EVENTS) {
+            /* shadow load requests (never pending here) and HW status */
+            qemu_log_mask(LOG_UNIMP, "imx95-dpu: SYNC on signal %u\n",
+                          BLIT_SYNC_ID(word));
+        } else if (imx95_blit_event_level(s, BLIT_SYNC_ID(word)) !=
+                   BLIT_SYNC_LEVEL(word)) {
+            s->cs_wait = true;
+            s->cs_wait_word = word;
+        }
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: sequencer instruction 0x%08x\n",
+                      word);
+        break;
     }
 }
 
 /*
- * Write one blit register, applying side effects: STORE9_TRIGGER runs the blit,
- * and the ComCtrl interrupt PRESET/CLEAR registers maintain the completion
- * status the driver's fence waits on (the SW interrupt is asserted in STATUS1).
+ * Run the sequencer: release a stalled SYNC whose event has arrived, then
+ * execute words (those of a CALLed list first, then the HIF queue) until it
+ * stalls again or runs dry. Called whenever a word is pushed or an event
+ * changes.
+ */
+static void imx95_blit_cs_kick(IMX95DPUState *s)
+{
+    uint32_t budget = BLIT_CS_CALL_WORDS;
+
+    if (s->cs_running) {
+        return;
+    }
+    s->cs_running = true;
+    if (s->cs_wait &&
+        imx95_blit_event_level(s, BLIT_SYNC_ID(s->cs_wait_word)) ==
+        BLIT_SYNC_LEVEL(s->cs_wait_word)) {
+        s->cs_wait = false;
+    }
+    while (!s->cs_wait) {
+        uint32_t word;
+
+        if (s->cs_depth) {
+            uint32_t *pc = &s->cs_pc[s->cs_depth - 1];
+
+            if (!budget-- || !imx95_blit_cs_ldl(s, *pc, &word)) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "imx95-dpu: command list at 0x%x unreadable "
+                              "or without RET\n", *pc);
+                s->cs_depth = 0;
+                imx95_blit_cs_decoder_reset(s);
+                break;
+            }
+            *pc += 4;
+        } else if (s->cs_queue_count) {
+            word = s->cs_queue[0];
+            s->cs_queue_count--;
+            memmove(s->cs_queue, s->cs_queue + 1,
+                    s->cs_queue_count * sizeof(*s->cs_queue));
+        } else {
+            break;
+        }
+        imx95_blit_cs_word(s, word);
+    }
+    s->cs_running = false;
+}
+
+/* Push one word into the command FIFO (HIF write) and let the sequencer run. */
+static void imx95_blit_hif_word(IMX95DPUState *s, uint32_t word)
+{
+    if (!s->cs_lock_cnt[BLIT_LOCK_HIF]) {
+        qemu_log_mask(LOG_GUEST_ERROR, "imx95-dpu: HIF write while locked\n");
+        return;
+    }
+    if (s->cs_queue_count >= imx95_blit_cs_capacity(s)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "imx95-dpu: command FIFO overflow\n");
+        return;
+    }
+    s->cs_queue[s->cs_queue_count++] = word;
+    imx95_blit_cs_kick(s);
+}
+
+/* A key written to a LockUnlock register (8QM RM 15.7.3.4.2.3.2). */
+static void imx95_blit_lock_write(IMX95DPUState *s, int blk, uint32_t key)
+{
+    bool ok = false;
+
+    if (!s->cs_lock_freeze[blk]) {
+        switch (key) {
+        case BLIT_KEY_LOCK:
+            ok = s->cs_lock_cnt[blk] > 0;
+            s->cs_lock_cnt[blk] -= ok;
+            break;
+        case BLIT_KEY_UNLOCK:
+            ok = s->cs_lock_cnt[blk] < BLIT_LOCK_MAX;
+            s->cs_lock_cnt[blk] += ok;
+            break;
+        case BLIT_KEY_PRIVILEGE:
+            ok = !s->cs_lock_priv[blk];
+            s->cs_lock_priv[blk] = true;
+            break;
+        case BLIT_KEY_UNPRIVILEGE:
+            ok = s->cs_lock_priv[blk];
+            s->cs_lock_priv[blk] = false;
+            break;
+        case BLIT_KEY_FREEZE:
+            ok = true;
+            s->cs_lock_freeze[blk] = true;
+            break;
+        }
+    }
+    if (!ok) {
+        /* the hardware answers with a bus error */
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "imx95-dpu: invalid lock key 0x%08x\n", key);
+    }
+}
+
+static uint32_t imx95_blit_lock_status(IMX95DPUState *s, int blk)
+{
+    return (s->cs_lock_cnt[blk] == 0) | (s->cs_lock_priv[blk] << 4) |
+           (s->cs_lock_freeze[blk] << 8);
+}
+
+/* STORE9_TRIGGER SEQ_COMPLETE: the event follows when the pipeline is empty. */
+static void imx95_blit_seq_complete(IMX95DPUState *s)
+{
+    /* Blits finish within their START write, so the pipeline is empty now. */
+    imx95_blit_event_set(s, BLIT_EV_STORE9_SEQCOMP);
+}
+
+/*
+ * STORE9_START: run the frame. The shadow registers load first when the
+ * synchronizer was triggered (SINGLE mode) or is in AUTO mode, and the frame
+ * completes when its data is in memory (8QM RM 15.7.3.4.3.2).
+ */
+static void imx95_blit_start(IMX95DPUState *s)
+{
+    bool reload = s->store9_sync_pending ||
+                  (dpu_r(s, BLIT_PIXENGCFG_STORE9_STATIC) &
+                   BLIT_STORE9_SYNC_MODE_AUTO);
+
+    s->store9_sync_pending = false;
+    if (reload) {
+        imx95_blit_event_set(s, BLIT_EV_STORE9_SHDLOAD);
+    }
+    imx95_blit_run(s);
+    imx95_blit_event_set(s, BLIT_EV_STORE9_FRAMECOMP);
+}
+
+/* The CONTROL register of the sequencer: clear bits only (write-only). */
+static void imx95_blit_cs_control(IMX95DPUState *s, uint32_t val)
+{
+    if (val & BLIT_CMDSEQ_CTRL_CLEAR) {
+        s->cs_queue_count = 0;
+        s->cs_wait = false;
+        s->cs_depth = 0;
+        imx95_blit_cs_decoder_reset(s);
+    } else if (val & BLIT_CMDSEQ_CTRL_CLRCMDBUF) {
+        s->cs_queue_count = 0;
+    }
+    /*
+     * CLRRBUF and CLRAXIW clear the prefetch buffer and the AXI write path,
+     * which are not modelled.
+     */
+}
+
+/* Registers the blit side handles itself instead of the plain register file */
+static bool imx95_blit_owns(hwaddr off)
+{
+    return (off >= BLIT_CMDSEQ_HIF && off <= BLIT_CMDSEQ_LAST) ||
+           (off >= BLIT_COMCTRL_INTENABLE(0) &&
+            off < BLIT_COMCTRL_INTSTATUS(BLIT_COMCTRL_BANKS)) ||
+           (off >= BLIT_COMCTRL_SEQ_ALIAS &&
+            off < BLIT_COMCTRL_SEQ_ALIAS_END) ||
+           off == BLIT_STORE9_TRIGGER || off == BLIT_STORE9_START;
+}
+
+/*
+ * Write one blit register, applying side effects: the HIF pushes a command
+ * word, the command buffer registers set up the sequencer, STORE9_TRIGGER and
+ * STORE9_START drive the blit, and the ComCtrl interrupt registers maintain
+ * the events the sequencer's SYNC and the driver's fence wait on.
  */
 static void imx95_blit_reg_write(IMX95DPUState *s, hwaddr off, uint32_t val)
 {
+    if (off >= BLIT_COMCTRL_SEQ_ALIAS && off < BLIT_COMCTRL_SEQ_ALIAS_END) {
+        off -= BLIT_COMCTRL_SEQ_ALIAS - 0x1000;
+    }
+    if (off >= IMX95_DPU_REG_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "imx95-dpu: write to bad offset 0x%" HWADDR_PRIx "\n",
+                      off);
+        return;
+    }
+    off &= ~(hwaddr)3;
+
+    if (off >= BLIT_CMDSEQ_HIF && off < BLIT_CMDSEQ_HIF_END) {
+        imx95_blit_hif_word(s, val);
+        return;
+    }
+    if (off >= BLIT_COMCTRL_INTENABLE(0) &&
+        off < BLIT_COMCTRL_INTSTATUS(BLIT_COMCTRL_BANKS)) {
+        /* ENABLE, PRESET, CLEAR and STATUS: BLIT_COMCTRL_BANKS words each */
+        unsigned idx = (off - BLIT_COMCTRL_INTENABLE(0)) / 4;
+        unsigned bank = idx % BLIT_COMCTRL_BANKS;
+        uint32_t *st = imx95_blit_status(s, bank);
+
+        val &= imx95_blit_bank_mask(bank);
+        switch (idx / BLIT_COMCTRL_BANKS) {
+        case 0:
+            s->regs[off >> 2] = val;
+            break;
+        case 1:
+            *st |= val;
+            break;
+        case 2:
+            *st &= ~val;
+            break;
+        default:
+            return;     /* STATUS is read-only */
+        }
+        imx95_blit_update_irq(s);
+        imx95_blit_cs_kick(s);
+        return;
+    }
+
+    if (off >= BLIT_CMDSEQ_BUFFERADDRESS && off <= BLIT_CMDSEQ_LAST) {
+        if (off == BLIT_CMDSEQ_STATUS) {
+            return;     /* read-only */
+        }
+        if (!s->cs_lock_cnt[BLIT_LOCK_MAIN]) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "imx95-dpu: command sequencer is locked\n");
+            return;
+        }
+        if (off == BLIT_CMDSEQ_CONTROL) {
+            imx95_blit_cs_control(s, val);
+            return;
+        }
+        s->regs[off >> 2] = val;
+        return;
+    }
+
     switch (off) {
-    case BLIT_COMCTRL_INTPRESET0:
-        s->comctrl_status0 |= val;
+    case BLIT_CMDSEQ_LOCKUNLOCKHIF:
+        imx95_blit_lock_write(s, BLIT_LOCK_HIF, val);
         return;
-    case BLIT_COMCTRL_INTPRESET1:
-        s->comctrl_status1 |= val;   /* blit done: SW interrupt asserted */
-        imx95_blit_update_irq(s);
+    case BLIT_CMDSEQ_LOCKUNLOCK:
+        imx95_blit_lock_write(s, BLIT_LOCK_MAIN, val);
         return;
-    case BLIT_COMCTRL_INTCLEAR0:
-        s->comctrl_status0 &= ~val;
-        return;
-    case BLIT_COMCTRL_INTCLEAR1:
-        s->comctrl_status1 &= ~val;   /* driver ack lowers the line */
-        imx95_blit_update_irq(s);
+    case BLIT_CMDSEQ_LOCKSTATUSHIF:
+    case BLIT_CMDSEQ_LOCKSTATUS:
+        return;         /* read-only */
+    case BLIT_STORE9_TRIGGER:
+        if (val & BLIT_STORE9_SYNC_TRIGGER) {
+            s->store9_sync_pending = true;
+        }
+        if (val & BLIT_STORE9_SEQ_COMPLETE) {
+            imx95_blit_seq_complete(s);
+        }
+        break;
+    case BLIT_STORE9_START:
+        s->regs[off >> 2] = val;
+        if (val & 1) {
+            imx95_blit_start(s);
+        }
         return;
     default:
         break;
     }
 
     s->regs[off >> 2] = val;
-    if (off == BLIT_STORE9_TRIGGER && (val & BLIT_STORE9_SYNC_TRIGGER)) {
-        imx95_blit_run(s);
-    }
-}
-
-/*
- * Feed one word into the Command Sequencer's HIF decoder. A "write N" opcode
- * (top byte 0x14) is followed by a target offset then N values; "sync" opcodes
- * (0x20) are no-ops here because the blit runs synchronously on its trigger.
- */
-static void imx95_blit_hif_word(IMX95DPUState *s, uint32_t word)
-{
-    if (s->hif_count == 0 && !s->hif_have_off) {
-        uint32_t op = word >> 24;
-        if (s->trace) {
-            qemu_log("imx95-dpu: HIF op 0x%08x\n", word);
-        }
-        if (op == BLIT_HIF_OP_WRITE) {
-            s->hif_count = word & 0xffff;   /* N values follow the offset */
-            s->hif_have_off = true;
-        } else if (op != BLIT_HIF_OP_SYNC && s->trace) {
-            qemu_log("imx95-dpu: blit HIF unknown opcode 0x%08x\n", word);
-        }
-        return;
-    }
-
-    if (s->hif_have_off) {
-        s->hif_off = word;                  /* target byte offset */
-        s->hif_have_off = false;
-        return;
-    }
-
-    if (s->trace) {
-        qemu_log("imx95-dpu: HIF wr [0x%05x] = 0x%08x\n",
-                 (unsigned)s->hif_off, word);
-    }
-    imx95_blit_reg_write(s, s->hif_off, word);
-    s->hif_off += 4;
-    s->hif_count--;
 }
 
 static uint64_t imx95_dpu_read(void *opaque, hwaddr off, unsigned size)
 {
     IMX95DPUState *s = opaque;
 
-    if (off == DPU_CMDSEQ_STATUS) {
-        /*
-         * Report the sequencer idle with a full FIFO so the dpu95 blit probe's
-         * untimed IDLE + FIFOSPACE>=192 polls pass instantly (the real command
-         * FIFO is never exercised in emulation). NOT the reset value
-         * 0x41000080 (FIFOSPACE=128, below the threshold).
-         */
-        return DPU_CMDSEQ_STATUS_IDLE | DPU_CMDSEQ_STATUS_FIFOSPACE;
+    if (off >= BLIT_CMDSEQ_HIF && off < BLIT_CMDSEQ_HIF_END) {
+        return 0;               /* the command FIFO port reads as zero */
     }
-    if (off == BLIT_COMCTRL_INTSTATUS0) {
-        return s->comctrl_status0;
-    }
-    if (off == BLIT_COMCTRL_INTSTATUS1) {
-        return s->comctrl_status1;   /* blit-completion SW interrupt */
+    switch (off) {
+    case BLIT_CMDSEQ_STATUS:
+        return imx95_blit_cs_status(s);
+    case BLIT_CMDSEQ_LOCKSTATUSHIF:
+        return imx95_blit_lock_status(s, BLIT_LOCK_HIF);
+    case BLIT_CMDSEQ_LOCKSTATUS:
+        return imx95_blit_lock_status(s, BLIT_LOCK_MAIN);
+    case BLIT_CMDSEQ_LOCKUNLOCKHIF:
+    case BLIT_CMDSEQ_LOCKUNLOCK:
+    case BLIT_CMDSEQ_CONTROL:
+        return 0;               /* write-only */
+    case BLIT_COMCTRL_INTSTATUS(0) ... BLIT_COMCTRL_INTSTATUS(2):
+        return *imx95_blit_status(s, (off - BLIT_COMCTRL_INTSTATUS(0)) / 4);
     }
     if (off == DPU_INT_STATUS0) {
         return s->int_status;
@@ -2263,18 +2786,13 @@ static void imx95_dpu_write(void *opaque, hwaddr off, uint64_t val,
         s->int_status2[1] |= (uint32_t)val;
         imx95_dpu_update_irq(s);
         return;
-    case BLIT_CMDSEQ_HIF:
-        imx95_blit_hif_word(s, (uint32_t)val);   /* command-stream port */
-        return;
-    case BLIT_STORE9_TRIGGER:
-    case BLIT_COMCTRL_INTPRESET0:
-    case BLIT_COMCTRL_INTPRESET1:
-    case BLIT_COMCTRL_INTCLEAR0:
-    case BLIT_COMCTRL_INTCLEAR1:
-        imx95_blit_reg_write(s, off, (uint32_t)val);  /* also handles direct */
-        return;
     default:
         break;
+    }
+
+    if (imx95_blit_owns(off)) {
+        imx95_blit_reg_write(s, off, (uint32_t)val);
+        return;
     }
 
     s->regs[off >> 2] = val;
@@ -2327,6 +2845,22 @@ static void imx95_dpu_reset(DeviceState *dev)
     s->hif_have_off = false;
     s->comctrl_status0 = 0;
     s->comctrl_status1 = 0;
+    s->comctrl_status2 = 0;
+    s->store9_sync_pending = false;
+    s->cs_queue_count = 0;
+    s->cs_wait = false;
+    s->cs_depth = 0;
+    s->cs_running = false;
+    imx95_blit_cs_decoder_reset(s);
+    for (int i = 0; i < 2; i++) {
+        s->cs_lock_cnt[i] = 1;          /* unlocked */
+        s->cs_lock_priv[i] = false;
+        s->cs_lock_freeze[i] = false;
+    }
+    s->regs[BLIT_CMDSEQ_BUFFERSIZE >> 2] = BLIT_CMDSEQ_SIZE_RESET;
+    s->regs[BLIT_CMDSEQ_WATERMARK >> 2] = BLIT_CMDSEQ_WATERMARK_RESET;
+    s->regs[BLIT_CMDSEQ_PREFETCHEND >> 2] = 0xfffffffcu;
+    s->regs[BLIT_PIXENGCFG_STORE9_STATIC >> 2] = BLIT_STORE9_STATIC_RESET;
     imx95_dpu_update_irq(s);
     imx95_blit_update_irq(s);
 
@@ -2350,6 +2884,7 @@ static void imx95_dpu_realize(DeviceState *dev, Error **errp)
     IMX95DPUState *s = IMX95_DPU(dev);
 
     s->regs = g_malloc0(IMX95_DPU_REG_SIZE);
+    s->cs_queue = g_new0(uint32_t, BLIT_CS_QUEUE_MAX);
     s->trace = getenv("IMX95_DPU_TRACE") != NULL;
     s->pipe_trace = getenv("IMX95_DPU_TRACE_PIPE") != NULL;
     s->invalidate = true;
@@ -2365,6 +2900,9 @@ static void imx95_dpu_realize(DeviceState *dev, Error **errp)
     }
     for (int i = 0; i < DPU_NUM_IRQ_OUT2; i++) {
         sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq_out2[i]);
+    }
+    for (int i = 0; i < DPU_NUM_STORE9_IRQ; i++) {
+        sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->store9_irq[i]);
     }
     s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, imx95_dpu_vblank_tick, s);
     for (int st = 0; st < DPU_NUM_STREAMS; st++) {
@@ -2407,6 +2945,60 @@ static int imx95_dpu_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool imx95_dpu_cs_needed(void *opaque)
+{
+    IMX95DPUState *s = opaque;
+
+    return s->comctrl_status2 || s->store9_sync_pending || s->cs_queue_count ||
+           s->cs_opw || s->cs_args_left || s->cs_fix || s->cs_wait ||
+           s->cs_depth || s->hif_count || s->hif_have_off ||
+           s->cs_lock_cnt[0] != 1 || s->cs_lock_cnt[1] != 1 ||
+           s->cs_lock_priv[0] || s->cs_lock_priv[1] ||
+           s->cs_lock_freeze[0] || s->cs_lock_freeze[1];
+}
+
+static bool imx95_dpu_cs_queue_valid(void *opaque, int version_id)
+{
+    IMX95DPUState *s = opaque;
+
+    return s->cs_queue_count <= BLIT_CS_QUEUE_MAX &&
+           s->cs_depth <= BLIT_CS_CALL_DEPTH &&
+           s->cs_lock_cnt[0] <= BLIT_LOCK_MAX &&
+           s->cs_lock_cnt[1] <= BLIT_LOCK_MAX;
+}
+
+/*
+ * Blit side state beyond the original stream: the third ComCtrl event bank,
+ * the Store9 synchronizer, and the command sequencer's queue, instruction in
+ * flight, stall and call stack, and block locks. Sent only when not at reset.
+ */
+static const VMStateDescription vmstate_imx95_dpu_cs = {
+    .name = TYPE_IMX95_DPU "/cmdseq",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = imx95_dpu_cs_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(comctrl_status2, IMX95DPUState),
+        VMSTATE_BOOL(store9_sync_pending, IMX95DPUState),
+        VMSTATE_UINT32(cs_opw, IMX95DPUState),
+        VMSTATE_UINT32(cs_args_left, IMX95DPUState),
+        VMSTATE_UINT32_ARRAY(cs_arg, IMX95DPUState, 2),
+        VMSTATE_BOOL(cs_fix, IMX95DPUState),
+        VMSTATE_BOOL(cs_wait, IMX95DPUState),
+        VMSTATE_UINT32(cs_wait_word, IMX95DPUState),
+        VMSTATE_UINT32(cs_depth, IMX95DPUState),
+        VMSTATE_UINT32_ARRAY(cs_pc, IMX95DPUState, BLIT_CS_CALL_DEPTH),
+        VMSTATE_UINT8_ARRAY(cs_lock_cnt, IMX95DPUState, 2),
+        VMSTATE_BOOL_ARRAY(cs_lock_priv, IMX95DPUState, 2),
+        VMSTATE_BOOL_ARRAY(cs_lock_freeze, IMX95DPUState, 2),
+        VMSTATE_UINT32(cs_queue_count, IMX95DPUState),
+        VMSTATE_VALIDATE("command queue bounds", imx95_dpu_cs_queue_valid),
+        VMSTATE_VARRAY_UINT32(cs_queue, IMX95DPUState, cs_queue_count, 0,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_imx95_dpu = {
     .name = TYPE_IMX95_DPU,
     .version_id = 1,
@@ -2434,6 +3026,10 @@ static const VMStateDescription vmstate_imx95_dpu = {
         VMSTATE_UINT32(comctrl_status0, IMX95DPUState),
         VMSTATE_UINT32(comctrl_status1, IMX95DPUState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_imx95_dpu_cs,
+        NULL
     },
 };
 
