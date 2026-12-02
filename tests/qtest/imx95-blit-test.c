@@ -1637,6 +1637,152 @@ static void test_blit_start_condition(void)
     qtest_quit(qts);
 }
 
+/*
+ * Timed completion (blit-timing). At 1 MHz an 8x8 fill (2 pixels per clock)
+ * takes 32 clocks, 32000 ns; a copy takes 64 clocks.
+ */
+#define TIMED_ARGS \
+    "-machine imx95-19x19-evk -accel qtest " \
+    "-global driver=imx95.dpu,property=blit-timing,value=on " \
+    "-global driver=imx95.dpu,property=blit-clock-hz,value=1000000"
+
+static uint32_t first_px(QTestState *qts, uint64_t gpa)
+{
+    uint32_t px;
+
+    qtest_memread(qts, gpa, &px, sizeof(px));
+    return le32_to_cpu(px);
+}
+
+static void dirty(QTestState *qts, uint64_t gpa, uint8_t v)
+{
+    uint8_t pre[W * H * BYTESPP];
+
+    memset(pre, v, sizeof(pre));
+    qtest_memwrite(qts, gpa, pre, sizeof(pre));
+}
+
+/* The output, the events, the interrupt and STATUS follow the timer. */
+static void test_blit_timed_completion(void)
+{
+    QTestState *qts = qtest_init(TIMED_ARGS);
+
+    irqsteer_unmask(qts, 448);
+    dpu_wr(qts, COMCTRL_ENABLE0, EV_SHDLOAD | EV_FRAMECOMPLETE);
+    dirty(qts, DST_GPA, 0xa5);
+    set_dst(qts, DST_GPA);
+    hif_w1(qts, FD9_CONSTCOLOR0, 0x11223344);
+    hif_w1(qts, FD9_FRAMEDIM, DIM(W, H));
+    hif_w1(qts, FD9_LAYERPROP0, 0);
+    hif_w1(qts, STORE9_TRIGGER, SYNC_TRIGGER);
+    hif_w1(qts, STORE9_START, 1);
+
+    /* started: the shadow load is signalled, the frame is not done */
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==, EV_SHDLOAD);
+    g_assert_cmphex(irqsteer_status(qts, 448), ==, 1);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==, 0);
+    g_assert_cmphex(first_px(qts, DST_GPA), ==, 0xa5a5a5a5);
+
+    qtest_clock_step(qts, 31000);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==, EV_SHDLOAD);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==, 0);
+    g_assert_cmphex(first_px(qts, DST_GPA), ==, 0xa5a5a5a5);
+
+    qtest_clock_step(qts, 2000);
+    g_assert_cmphex(first_px(qts, DST_GPA), ==, 0x44332211);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==,
+                    EV_SHDLOAD | EV_FRAMECOMPLETE);
+    g_assert_cmphex(irqsteer_status(qts, 448), ==, 3);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==,
+                    STATUS_IDLE);
+    qtest_quit(qts);
+}
+
+/* The program's SYNCs stall until the blit is done; seq-complete follows it. */
+static void test_blit_timed_sync(void)
+{
+    QTestState *qts = qtest_init(TIMED_ARGS);
+
+    dirty(qts, DST_GPA, 0xa5);
+    set_dst(qts, DST_GPA);
+    hif_w1(qts, FD9_CONSTCOLOR0, 0x11223344);
+    hif_w1(qts, FD9_FRAMEDIM, DIM(W, H));
+    hif_w1(qts, FD9_LAYERPROP0, 0);
+    trigger(qts);
+    hif_w1(qts, SCRATCH2, 0x5a5a);          /* behind the seq-complete SYNC */
+
+    /* stalled on the sequence-complete event, the write has not run */
+    g_assert_cmphex(dpu_rd(qts, SCRATCH2), ==, 0);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==, 0);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0) & EV_SEQCOMPLETE, ==, 0);
+    qtest_clock_step(qts, 10000);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH2), ==, 0);
+
+    qtest_clock_step(qts, 30000);
+    g_assert_cmphex(first_px(qts, DST_GPA), ==, 0x44332211);
+    g_assert_cmphex(dpu_rd(qts, SCRATCH2), ==, 0x5a5a);
+    /* the program cleared the shadow-load and seq-complete events */
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0), ==, EV_FRAMECOMPLETE);
+    g_assert_cmphex(dpu_rd(qts, CMDSEQ_STATUS) & STATUS_IDLE, ==,
+                    STATUS_IDLE);
+    qtest_quit(qts);
+}
+
+/* The blit uses the registers latched at START, not later writes. */
+static void test_blit_timed_latch(void)
+{
+    QTestState *qts = qtest_init(TIMED_ARGS);
+
+    dirty(qts, DST_GPA, 0xa5);
+    dirty(qts, DST_GPA + 0x1000, 0xa5);
+    set_dst(qts, DST_GPA);
+    hif_w1(qts, FD9_CONSTCOLOR0, 0x11223344);
+    hif_w1(qts, FD9_FRAMEDIM, DIM(W, H));
+    hif_w1(qts, FD9_LAYERPROP0, 0);
+    hif_w1(qts, STORE9_TRIGGER, SYNC_TRIGGER);
+    hif_w1(qts, STORE9_START, 1);
+
+    /* the next blit's registers go in while the first one runs */
+    set_dst(qts, DST_GPA + 0x1000);
+    hif_w1(qts, FD9_CONSTCOLOR0, 0x99887766);
+
+    qtest_clock_step(qts, 40000);
+    g_assert_cmphex(first_px(qts, DST_GPA), ==, 0x44332211);
+    g_assert_cmphex(first_px(qts, DST_GPA + 0x1000), ==, 0xa5a5a5a5);
+
+    /* START while busy completes the earlier blit first */
+    hif_w1(qts, STORE9_START, 1);
+    qtest_clock_step(qts, 40000);
+    g_assert_cmphex(first_px(qts, DST_GPA + 0x1000), ==, 0x66778899);
+    qtest_quit(qts);
+}
+
+/* A copy is counted at one pixel per clock: twice the fill's time. */
+static void test_blit_timed_copy(void)
+{
+    QTestState *qts = qtest_init(TIMED_ARGS);
+    uint32_t px[W * H];
+    int i;
+
+    for (i = 0; i < W * H; i++) {
+        px[i] = cpu_to_le32(0x01020304 + i);
+    }
+    qtest_memwrite(qts, SRC_GPA, px, sizeof(px));
+    dirty(qts, DST_GPA, 0xa5);
+    set_dst(qts, DST_GPA);
+    set_src(qts, SRC_GPA, W, H);
+    hif_w1(qts, STORE9_TRIGGER, SYNC_TRIGGER);
+    hif_w1(qts, STORE9_START, 1);
+
+    qtest_clock_step(qts, 63000);
+    g_assert_cmphex(first_px(qts, DST_GPA), ==, 0xa5a5a5a5);
+    qtest_clock_step(qts, 2000);
+    g_assert_cmphex(first_px(qts, DST_GPA), ==, 0x01020304);
+    g_assert_cmphex(dpu_rd(qts, COMCTRL_STATUS0) & EV_FRAMECOMPLETE, ==,
+                    EV_FRAMECOMPLETE);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1669,5 +1815,9 @@ int main(int argc, char **argv)
     qtest_add_func("imx95/blit/cmdseq-opcodes", test_cmdseq_opcodes);
     qtest_add_func("imx95/blit/store9-irq", test_blit_store9_irq);
     qtest_add_func("imx95/blit/start-condition", test_blit_start_condition);
+    qtest_add_func("imx95/blit/timed-completion", test_blit_timed_completion);
+    qtest_add_func("imx95/blit/timed-sync", test_blit_timed_sync);
+    qtest_add_func("imx95/blit/timed-latch", test_blit_timed_latch);
+    qtest_add_func("imx95/blit/timed-copy", test_blit_timed_copy);
     return g_test_run();
 }

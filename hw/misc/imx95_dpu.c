@@ -40,6 +40,9 @@
  *    (FetchRot9)
  *    and RGBA<->YUV colour conversion (CSC). qtest coverage in
  *    tests/qtest/imx95-blit-test.c (fill/copy/blend/scale, integrity oracles).
+ *    By default a blit completes inside its STORE9_START write. With the
+ *    blit-timing property it completes after a delay derived from the
+ *    engine's throughput, from a timer (see imx95_blit_start()).
  *    ROP9 is modelled as the neutral passthrough the RM defines for
  *    CONTROL.Mode = 0 (reset): the primary input goes through unchanged. A
  *    trace of every libg2d call the BSP samples make, and of the reference
@@ -59,9 +62,11 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qapi/error.h"
 #include "qemu/module.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "qom/object.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
@@ -602,6 +607,20 @@ struct IMX95DPUState {
     uint8_t  cs_lock_cnt[2];    /* unlock counters, main and HIF block */
     bool     cs_lock_priv[2];
     bool     cs_lock_freeze[2];
+
+    /*
+     * Timed blit completion (property blit-timing). A started blit is held
+     * as a copy of the register file taken at STORE9_START (what the shadow
+     * load would have latched) and executes when blit_timer fires; the
+     * frame-complete event follows, and so does a sequence-complete event
+     * requested while the blit was in flight. A save completes it first.
+     */
+    bool     blit_timing;
+    uint32_t blit_clock_hz;
+    QEMUTimer *blit_timer;
+    bool     blit_busy;
+    bool     blit_seqcomp_pending;
+    uint32_t *blit_regs;
 };
 
 /* Drive each modelled source's irqsteer line from (status & enable). */
@@ -1596,7 +1615,7 @@ static void imx95_blit_fetch_raw(IMX95DPUState *s, hwaddr fu,
  *
  * To RGB, with y, u, v 8-bit components widened to 10 bits by replication:
  *   R = y + ((2871 * (v - 514) + 872) >> 11)
- *   G = y + ((-705 * (u - 514) - 1463 * (v - 514) + 689) >> 11)
+ *   G = y + ((-705 * (u - 514) - 1463 * (v - 514) + 686) >> 11)
  *   B = y + ((3629 * (u - 514) + 995) >> 11)
  * clamped to 0..1023 (514 is the widened 128).
  */
@@ -1605,7 +1624,7 @@ static void blit_yuv_to_rgb(BlitPix *o, uint32_t y, uint32_t u, uint32_t v)
     int32_t cu = (int32_t)u - 514, cv = (int32_t)v - 514;
     int32_t rgb[3] = {
         y + ((2871 * cv + 872) >> 11),
-        y + ((-705 * cu - 1463 * cv + 689) >> 11),
+        y + ((-705 * cu - 1463 * cv + 686) >> 11),
         y + ((3629 * cu + 995) >> 11),
     };
 
@@ -2117,103 +2136,151 @@ static bool blit_yuv_plane(IMX95DPUState *s, int p, BlitYuvPlane *pl)
  * only. Fitted to the output of i.MX 95 silicon for all ten libg2d YUV
  * destination formats. 4:4:4 planes get the unfiltered values.
  */
-static void imx95_blit_copy_to_yuv(IMX95DPUState *s, const BlitFmt *sfmt,
-                                   uint32_t w, uint32_t h)
+typedef struct BlitYuvStore {
+    uint32_t w, ns;
+    bool packed, swap;
+    BlitYuvPlane pl[3];
+    bool used[3];
+    BlitPix *spx, *out;
+    uint8_t *raw;
+    uint16_t *yy, *u1, *v1, *uf, *vf, *pu, *pv, *cu, *cv;
+} BlitYuvStore;
+
+static void blit_yuv_store_free(BlitYuvStore *st)
+{
+    g_free(st->spx);
+    g_free(st->out);
+    g_free(st->raw);
+    g_free(st->yy);
+}
+
+/* Set up the store of @w pixel rows; false if the planes are not usable. */
+static bool blit_yuv_store_init(IMX95DPUState *s, BlitYuvStore *st,
+                                uint32_t w)
 {
     uint32_t ctl = dpu_r(s, BLIT_STORE9_CONTROL);
-    bool packed = (ctl >> 18) & 1;
-    bool swap = ((ctl >> 18) & 3) == 3;
-    uint32_t ns = (w + 1) / 2;
-    BlitYuvPlane pl[3] = { };
-    bool used[3] = { };
-    g_autofree BlitPix *spx = g_new(BlitPix, w);
-    g_autofree BlitPix *out = g_new(BlitPix, w);
-    g_autofree uint8_t *raw = g_malloc((size_t)w * 4);
-    g_autofree uint16_t *yy = g_new0(uint16_t, 3 * w + 6 * ns);
-    uint16_t *u1 = yy + w, *v1 = u1 + w, *uf = v1 + w, *vf = uf + ns;
-    uint16_t *pu = vf + ns, *pv = pu + ns, *cu = pv + ns, *cv = cu + ns;
 
+    *st = (BlitYuvStore){ .w = w, .ns = (w + 1) / 2,
+                          .packed = (ctl >> 18) & 1,
+                          .swap = ((ctl >> 18) & 3) == 3 };
     if ((ctl >> 20) & 3) {
         qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit YUV422 downsampling mode "
                       "%u (only 1, linear co-aligned, is modelled)\n",
                       (ctl >> 20) & 3);
     }
-    for (int p = 0; p < (packed ? 1 : 3); p++) {
-        used[p] = blit_yuv_plane(s, p, &pl[p]);
+    for (int p = 0; p < (st->packed ? 1 : 3); p++) {
+        st->used[p] = blit_yuv_plane(s, p, &st->pl[p]);
     }
-    if (!used[0]) {
+    if (!st->used[0]) {
         if (s->trace) {
             qemu_log("imx95-dpu: blit YUV destination not modelled — "
                      "skipped\n");
         }
+        return false;
+    }
+    st->spx = g_new(BlitPix, w);
+    st->out = g_new(BlitPix, w);
+    st->raw = g_malloc((size_t)w * 4);
+    st->yy = g_new0(uint16_t, 3 * w + 6 * st->ns);
+    st->u1 = st->yy + w;
+    st->v1 = st->u1 + w;
+    st->uf = st->v1 + w;
+    st->vf = st->uf + st->ns;
+    st->pu = st->vf + st->ns;
+    st->pv = st->pu + st->ns;
+    st->cu = st->pv + st->ns;
+    st->cv = st->cu + st->ns;
+    return true;
+}
+
+/* Store row @y, the 10-bit RGB pixels @spx, in the planes. */
+static void blit_yuv_store_row(BlitYuvStore *st, uint32_t y,
+                               const BlitPix *spx)
+{
+    uint32_t w = st->w, ns = st->ns;
+    uint16_t *yy = st->yy, *u1 = st->u1, *v1 = st->v1;
+    uint16_t *uf = st->uf, *vf = st->vf, *pu = st->pu, *pv = st->pv;
+    uint16_t *cu = st->cu, *cv = st->cv;
+    BlitPix *out = st->out;
+
+    for (uint32_t x = 0; x < w; x++) {
+        int32_t r = spx[x].c[0], g = spx[x].c[1], b = spx[x].c[2];
+
+        yy[x] = MIN(1023, (612 * r + 1202 * g + 234 * b + 1024) >> 11);
+        u1[x] = MAX(0, MIN(1023, ((-346 * r - 678 * g + 1024 * b + 1024)
+                                  >> 11) + 514));
+        v1[x] = MAX(0, MIN(1023, ((1024 * r - 858 * g - 166 * b + 1024)
+                                  >> 11) + 514));
+    }
+    for (uint32_t i = 0; i < ns; i++) {
+        uint32_t x = 2 * i, l = x ? x - 1 : 0, r = MIN(x + 1, w - 1);
+
+        uf[i] = (u1[l] + 2 * u1[x] + u1[r] + 2) >> 2;
+        vf[i] = (v1[l] + 2 * v1[x] + v1[r] + 2) >> 2;
+        cu[i] = (pu[i] + uf[i] + 1) >> 1;
+        cv[i] = (pv[i] + vf[i] + 1) >> 1;
+        if (!y) {
+            cu[i] = uf[i];
+            cv[i] = vf[i];
+        }
+    }
+    for (int p = 0; p < (st->packed ? 1 : 3); p++) {
+        const BlitFmt *f = &st->pl[p].f;
+        uint32_t n = st->pl[p].hsub ? ns : w;
+        uint32_t row = y;
+
+        if (!st->used[p] || (st->pl[p].vsub && !(y & 1))) {
+            continue;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            BlitPix *o = out + i;
+
+            o->a = 0;
+            if (st->packed) {
+                /* U on the even pixels (V when swapped), V on the odd */
+                o->c[0] = yy[i];
+                o->c[1] = o->c[2] = ((i & 1) ^ st->swap) ? vf[i / 2]
+                                                         : uf[i / 2];
+            } else if (st->pl[p].hsub) {
+                o->c[0] = yy[2 * i];
+                o->c[1] = cu[i];
+                o->c[2] = cv[i];
+            } else {
+                o->c[0] = yy[i];
+                o->c[1] = u1[i];
+                o->c[2] = v1[i];
+            }
+        }
+        if (st->pl[p].vsub) {
+            row = y / 2;
+        }
+        blit_pack_row(f, out, st->raw, n);
+        cpu_physical_memory_write(st->pl[p].base +
+                                  (uint64_t)row * st->pl[p].stride,
+                                  st->raw, (size_t)n * (f->bpp / 8));
+        dma_account("dpu", "blit", true, (size_t)n * (f->bpp / 8));
+    }
+    memcpy(pu, uf, ns * sizeof(*pu));
+    memcpy(pv, vf, ns * sizeof(*pv));
+}
+
+static void imx95_blit_copy_to_yuv(IMX95DPUState *s, const BlitFmt *sfmt,
+                                   uint32_t w, uint32_t h)
+{
+    BlitYuvStore st;
+
+    if (!blit_yuv_store_init(s, &st, w)) {
         return;
     }
-
     for (uint32_t y = 0; y < h; y++) {
-        imx95_blit_fetch_line(s, BLIT_FU_FD9, sfmt, y, spx, raw, w);
-        for (uint32_t x = 0; x < w; x++) {
-            int32_t r = spx[x].c[0], g = spx[x].c[1], b = spx[x].c[2];
-
-            yy[x] = MIN(1023, (612 * r + 1202 * g + 234 * b + 1024) >> 11);
-            u1[x] = MAX(0, MIN(1023, ((-346 * r - 678 * g + 1024 * b + 1024)
-                                      >> 11) + 514));
-            v1[x] = MAX(0, MIN(1023, ((1024 * r - 858 * g - 166 * b + 1024)
-                                      >> 11) + 514));
-        }
-        for (uint32_t i = 0; i < ns; i++) {
-            uint32_t x = 2 * i, l = x ? x - 1 : 0, r = MIN(x + 1, w - 1);
-
-            uf[i] = (u1[l] + 2 * u1[x] + u1[r] + 2) >> 2;
-            vf[i] = (v1[l] + 2 * v1[x] + v1[r] + 2) >> 2;
-            cu[i] = (pu[i] + uf[i] + 1) >> 1;
-            cv[i] = (pv[i] + vf[i] + 1) >> 1;
-            if (!y) {
-                cu[i] = uf[i];
-                cv[i] = vf[i];
-            }
-        }
-        for (int p = 0; p < (packed ? 1 : 3); p++) {
-            const BlitFmt *f = &pl[p].f;
-            uint32_t n = pl[p].hsub ? ns : w;
-            uint32_t row = y;
-
-            if (!used[p] || (pl[p].vsub && !(y & 1))) {
-                continue;
-            }
-            for (uint32_t i = 0; i < n; i++) {
-                BlitPix *o = out + i;
-
-                o->a = 0;
-                if (packed) {
-                    /* U on the even pixels (V when swapped), V on the odd */
-                    o->c[0] = yy[i];
-                    o->c[1] = o->c[2] = ((i & 1) ^ swap) ? vf[i / 2]
-                                                         : uf[i / 2];
-                } else if (pl[p].hsub) {
-                    o->c[0] = yy[2 * i];
-                    o->c[1] = cu[i];
-                    o->c[2] = cv[i];
-                } else {
-                    o->c[0] = yy[i];
-                    o->c[1] = u1[i];
-                    o->c[2] = v1[i];
-                }
-            }
-            if (pl[p].vsub) {
-                row = y / 2;
-            }
-            blit_pack_row(f, out, raw, n);
-            cpu_physical_memory_write(pl[p].base + (uint64_t)row * pl[p].stride,
-                                      raw, (size_t)n * (f->bpp / 8));
-            dma_account("dpu", "blit", true, (size_t)n * (f->bpp / 8));
-        }
-        memcpy(pu, uf, ns * sizeof(*pu));
-        memcpy(pv, vf, ns * sizeof(*pv));
+        imx95_blit_fetch_line(s, BLIT_FU_FD9, sfmt, y, st.spx, st.raw, w);
+        blit_yuv_store_row(&st, y, st.spx);
     }
     if (s->trace) {
         qemu_log("imx95-dpu: blit YUV store %ux%u %s dst=0x%" PRIx64 "\n",
-                 w, h, packed ? "packed" : "planar", pl[0].base);
+                 w, h, st.packed ? "packed" : "planar", st.pl[0].base);
     }
+    blit_yuv_store_free(&st);
 }
 
 /*
@@ -2385,9 +2452,10 @@ static bool imx95_blit_sc_axis(IMX95DPUState *s, hwaddr dyn, hwaddr ctl,
 static bool imx95_blit_scale(IMX95DPUState *s, const BlitFmt *sfmt,
                              const BlitFmt *dfmt, uint32_t sw, uint32_t sh,
                              uint32_t w, uint32_t h, uint64_t dbase,
-                             uint32_t dstride)
+                             uint32_t dstride, bool to_yuv)
 {
     BlitScTaps *ht = NULL, *vt = NULL;
+    BlitYuvStore yst = { };
     bool vfirst = (dpu_r(s, BLIT_HSCALER9_DYN) & 0x3f) == BLIT_LINK_VSCALER9;
     uint32_t mw = vfirst ? sw : w;      /* width between the two passes */
     uint32_t mh = vfirst ? h : sh;
@@ -2407,6 +2475,9 @@ static bool imx95_blit_scale(IMX95DPUState *s, const BlitFmt *sfmt,
     imx95_blit_sc_axis(s, BLIT_VSCALER9_DYN, BLIT_VSCALER9_CONTROL,
                        BLIT_VSCALER9_SETUP1, BLIT_VSCALER9_SETUP2, sh, h,
                        &vt);
+    if (to_yuv && !blit_yuv_store_init(s, &yst, w)) {
+        goto out;
+    }
     if (MAX(MAX(sw, w), MAX(sh, h)) > BLIT_SC_MAX_DIM ||
         (uint64_t)MAX(sw, mw) * MAX(sh, mh) > BLIT_SC_MAX_PIX) {
         qemu_log_mask(LOG_GUEST_ERROR, "imx95-dpu: scaled blit %ux%u -> %ux%u "
@@ -2468,6 +2539,10 @@ static bool imx95_blit_scale(IMX95DPUState *s, const BlitFmt *sfmt,
             opx[x] = (BlitPix){ .c = { c.c[0], c.c[1], c.c[2], c.c[3] << 2 },
                                 .f = blit_factor8(c.c[3]), .a = c.c[3] };
         }
+        if (to_yuv) {
+            blit_yuv_store_row(&yst, y, opx);
+            continue;
+        }
         blit_pack_row(dfmt, opx, raw, w);
         cpu_physical_memory_write(dbase + (uint64_t)y * dstride, raw,
                                   (size_t)w * dn);
@@ -2475,6 +2550,7 @@ static bool imx95_blit_scale(IMX95DPUState *s, const BlitFmt *sfmt,
     }
     ok = true;
 out:
+    blit_yuv_store_free(&yst);
     blit_sc_taps_free(ht);
     blit_sc_taps_free(vt);
     return ok;
@@ -2501,7 +2577,7 @@ static void imx95_blit_run(IMX95DPUState *s)
     bool blend = copy &&
         BLIT_BLEND9_CLKEN(dpu_r(s, BLIT_PIXENGCFG_BLEND9_DYN)) != 0 &&
         (dpu_r(s, BLIT_BLEND9_CONTROL) & BLIT_BLEND9_MODE_BLEND);
-    BlitFmt sfmt, dfmt;
+    BlitFmt sfmt, dfmt = { };
     /* The source is converted from YUV (FetchDecode9), the destination to it */
     bool src_yuv = sprop & BLIT_LP_YUVCONV;
     bool dst_yuv = (dpu_r(s, BLIT_STORE9_CONTROL) >> 16) & 3;
@@ -2578,7 +2654,7 @@ static void imx95_blit_run(IMX95DPUState *s)
              * Transforming blit: HScaler9/VScaler9 in the pipeline scale the
              * source rect to the destination rect (imx95_blit_scale()).
              */
-            if (!scaler_on || !(rgb || (yuv && !dst_yuv))) {
+            if (!scaler_on || !(rgb || yuv)) {
                 if (s->trace) {
                     qemu_log("imx95-dpu: blit unsupported transform "
                              "(src %ux%u -> dst %ux%u, scaler %s)\n",
@@ -2587,7 +2663,7 @@ static void imx95_blit_run(IMX95DPUState *s)
                 return;
             }
             if (imx95_blit_scale(s, &sfmt, &dfmt, sw, sh, w, h, dbase,
-                                 dstride) && s->trace) {
+                                 dstride, dst_yuv) && s->trace) {
                 qemu_log("imx95-dpu: blit SCALE %ux%u -> %ux%u src=0x%" PRIx64
                          " dst=0x%" PRIx64 "\n", sw, sh, w, h, sbase, dbase);
             }
@@ -2803,7 +2879,8 @@ static uint32_t imx95_blit_cs_capacity(IMX95DPUState *s)
 
 static bool imx95_blit_cs_idle(IMX95DPUState *s)
 {
-    return !s->cs_wait && !s->cs_queue_count && !s->cs_depth;
+    return !s->cs_wait && !s->cs_queue_count && !s->cs_depth &&
+           !s->blit_busy;
 }
 
 static uint32_t imx95_blit_cs_status(IMX95DPUState *s)
@@ -3073,7 +3150,11 @@ static uint32_t imx95_blit_lock_status(IMX95DPUState *s, int blk)
 /* STORE9_TRIGGER SEQ_COMPLETE: the event follows when the pipeline is empty. */
 static void imx95_blit_seq_complete(IMX95DPUState *s)
 {
-    /* Blits finish within their START write, so the pipeline is empty now. */
+    /* The pipeline is empty unless a timed blit is still in flight. */
+    if (s->blit_busy) {
+        s->blit_seqcomp_pending = true;
+        return;
+    }
     imx95_blit_event_set(s, BLIT_EV_STORE9_SEQCOMP);
 }
 
@@ -3102,6 +3183,65 @@ static void imx95_blit_check_rop9(IMX95DPUState *s)
     }
 }
 
+/*
+ * Clock cycles the configured blit takes, from the engine's throughput: 2
+ * pixels per clock for a fill, 1 for a copy, blend or scale (counted on the
+ * larger of the source and destination rectangles), 0.5 for rotation and
+ * warp. The pixel counts are the frame sizes the run functions use.
+ */
+static uint64_t imx95_blit_cycles(IMX95DPUState *s)
+{
+    uint32_t w, h;
+    bool rot = dpu_r(s, BLIT_FR9_LAYERPROPERTY0) & BLIT_SRCBUF_ENABLE;
+
+    if ((dpu_r(s, BLIT_STORE9_SRCSEL) & 0x3f) == BLIT_STORE9_SRC_FETCHROT9 &&
+        rot) {
+        uint32_t fdim = dpu_r(s, BLIT_FU_FR9 + BLIT_FU_FRAMEDIM);
+
+        return 2 * (uint64_t)BLIT_DIM_W(fdim) * BLIT_DIM_H(fdim);
+    }
+    imx95_blit_frame_size(s, &w, &h);
+    if (dpu_r(s, BLIT_FD9_LAYERPROPERTY0) & BLIT_SRCBUF_ENABLE) {
+        uint32_t hctl = dpu_r(s, BLIT_HSCALER9_CONTROL);
+        uint32_t vctl = dpu_r(s, BLIT_VSCALER9_CONTROL);
+        uint64_t spx = (uint64_t)w * h;
+
+        if (BLIT_SCALER_CLKEN(dpu_r(s, BLIT_HSCALER9_DYN)) != 0 &&
+            BLIT_SCALER_ACTIVE(hctl)) {
+            w = SC_OUTPUT_SIZE(hctl);
+        }
+        if (BLIT_SCALER_CLKEN(dpu_r(s, BLIT_VSCALER9_DYN)) != 0 &&
+            BLIT_SCALER_ACTIVE(vctl)) {
+            h = SC_OUTPUT_SIZE(vctl);
+        }
+        return MAX(spx, (uint64_t)w * h);
+    }
+    return DIV_ROUND_UP((uint64_t)w * h, 2);
+}
+
+/* Run the held blit from its register snapshot, then signal completion. */
+static void imx95_blit_finish(IMX95DPUState *s)
+{
+    uint32_t *live = s->regs;
+
+    timer_del(s->blit_timer);
+    s->regs = s->blit_regs;
+    imx95_blit_check_rop9(s);
+    imx95_blit_run(s);
+    s->regs = live;
+    s->blit_busy = false;
+    imx95_blit_event_set(s, BLIT_EV_STORE9_FRAMECOMP);
+    if (s->blit_seqcomp_pending) {
+        s->blit_seqcomp_pending = false;
+        imx95_blit_event_set(s, BLIT_EV_STORE9_SEQCOMP);
+    }
+}
+
+static void imx95_blit_timer_cb(void *opaque)
+{
+    imx95_blit_finish(opaque);
+}
+
 static void imx95_blit_start(IMX95DPUState *s)
 {
     bool reload = s->store9_sync_pending ||
@@ -3109,8 +3249,22 @@ static void imx95_blit_start(IMX95DPUState *s)
                    BLIT_STORE9_SYNC_MODE_AUTO);
 
     s->store9_sync_pending = false;
+    if (s->blit_busy) {
+        /* the pipeline takes one frame at a time: finish the earlier one */
+        imx95_blit_finish(s);
+    }
     if (reload) {
         imx95_blit_event_set(s, BLIT_EV_STORE9_SHDLOAD);
+    }
+    if (s->blit_timing) {
+        uint64_t ns = muldiv64(imx95_blit_cycles(s), NANOSECONDS_PER_SECOND,
+                               s->blit_clock_hz);
+
+        memcpy(s->blit_regs, s->regs, IMX95_DPU_REG_SIZE);
+        s->blit_busy = true;
+        timer_mod_ns(s->blit_timer,
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(ns, 1));
+        return;
     }
     imx95_blit_check_rop9(s);
     imx95_blit_run(s);
@@ -3414,6 +3568,9 @@ static void imx95_dpu_reset(DeviceState *dev)
     s->cs_wait = false;
     s->cs_depth = 0;
     s->cs_running = false;
+    s->blit_busy = false;
+    s->blit_seqcomp_pending = false;
+    timer_del(s->blit_timer);
     imx95_blit_cs_decoder_reset(s);
     for (int i = 0; i < 2; i++) {
         s->cs_lock_cnt[i] = 1;          /* unlocked */
@@ -3448,6 +3605,14 @@ static void imx95_dpu_realize(DeviceState *dev, Error **errp)
 
     s->regs = g_malloc0(IMX95_DPU_REG_SIZE);
     s->cs_queue = g_new0(uint32_t, BLIT_CS_QUEUE_MAX);
+    if (s->blit_timing) {
+        if (!s->blit_clock_hz) {
+            error_setg(errp, "blit-clock-hz must not be 0");
+            return;
+        }
+        s->blit_regs = g_malloc(IMX95_DPU_REG_SIZE);
+    }
+    s->blit_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, imx95_blit_timer_cb, s);
     s->trace = getenv("IMX95_DPU_TRACE") != NULL;
     s->pipe_trace = getenv("IMX95_DPU_TRACE_PIPE") != NULL;
     s->invalidate = true;
@@ -3489,6 +3654,21 @@ static void imx95_dpu_realize(DeviceState *dev, Error **errp)
  * realize on the destination), the qemu_irq lines (levels are re-asserted in
  * post_load), and trace/pipe_trace (host-side env knobs, not guest state).
  */
+/*
+ * A timed blit in flight is not migrated: it completes first, so the saved
+ * memory and event state are those of a finished blit.
+ */
+static int imx95_dpu_pre_save(void *opaque)
+{
+    IMX95DPUState *s = opaque;
+
+    /* completing a blit can release the sequencer to start the next one */
+    while (s->blit_busy) {
+        imx95_blit_finish(s);
+    }
+    return 0;
+}
+
 static int imx95_dpu_post_load(void *opaque, int version_id)
 {
     IMX95DPUState *s = opaque;
@@ -3566,6 +3746,7 @@ static const VMStateDescription vmstate_imx95_dpu = {
     .name = TYPE_IMX95_DPU,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = imx95_dpu_pre_save,
     .post_load = imx95_dpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BUFFER_POINTER_UNSAFE(regs, IMX95DPUState, 0,
@@ -3596,6 +3777,14 @@ static const VMStateDescription vmstate_imx95_dpu = {
     },
 };
 
+static const Property imx95_dpu_properties[] = {
+    /* complete blits after a delay from the engine's throughput */
+    DEFINE_PROP_BOOL("blit-timing", IMX95DPUState, blit_timing, false),
+    /* clock the throughput is counted in (assumed: 400 MHz) */
+    DEFINE_PROP_UINT32("blit-clock-hz", IMX95DPUState, blit_clock_hz,
+                       400000000),
+};
+
 static void imx95_dpu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -3603,6 +3792,7 @@ static void imx95_dpu_class_init(ObjectClass *klass, const void *data)
     dc->realize = imx95_dpu_realize;
     device_class_set_legacy_reset(dc, imx95_dpu_reset);
     dc->vmsd = &vmstate_imx95_dpu;
+    device_class_set_props(dc, imx95_dpu_properties);
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
     dc->desc = "NXP i.MX 95 DPU";
 }

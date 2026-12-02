@@ -11,12 +11,18 @@
 # command's output between markers, then powers QEMU off.
 #
 # Usage:
-#   guest-run.sh [--trace] [--share DIR] [--timeout SEC] -- 'cmd1' 'cmd2' ...
+#   guest-run.sh [--trace] [--share DIR] [--timeout SEC] [--qemu-arg ARG]...
+#                -- 'cmd1' 'cmd2' ...
 #
 #   --trace        set IMX95_DPU_TRACE=1 (DPU register trace in trace.log)
 #   --share DIR    expose host DIR in the guest at /mnt/host (virtio-9p-pci on
 #                  the emulated PCIe root complex); mounted as the 2nd command
 #   --timeout SEC  per-command timeout (default 120; boot wait is 120 s)
+#   --qemu-arg ARG append ARG to the QEMU command line; repeat for several.
+#                  The DPU's properties need the long -global form because
+#                  the device type name contains a dot, for example
+#                  --qemu-arg -global --qemu-arg \
+#                  driver=imx95.dpu,property=blit-timing,value=on
 #
 # Environment (all required unless noted):
 #   QEMU      path to qemu-system-aarch64
@@ -37,12 +43,13 @@ set -u
 
 usage() { sed -n '/^# Usage:/,/^# Outputs/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
-TRACE=0; SHARE=""; TMO=120
+TRACE=0; SHARE=""; TMO=120; QARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --trace) TRACE=1; shift ;;
         --share) [ $# -ge 2 ] || usage; SHARE=$2; shift 2 ;;
         --timeout) [ $# -ge 2 ] || usage; TMO=$2; shift 2 ;;
+        --qemu-arg) [ $# -ge 2 ] || usage; QARGS+=("$2"); shift 2 ;;
         -h|--help) usage 0 ;;
         --) shift; break ;;
         *) echo "unknown option: $1" >&2; usage ;;
@@ -116,7 +123,7 @@ fi
     -append "console=ttyLP0,115200 cpuidle.off=1 root=/dev/mmcblk0p2 rw rootwait init=/bin/sh modprobe.blacklist=arm_smmuv3_pmu" \
     -device loader,file="$SM_ELF",cpu-num=6 \
     -drive if=none,format=qcow2,file="$WORK/ov.qcow2",id=mmc0 -device emmc,drive=mmc0 \
-    "${EXTRA[@]}" \
+    "${EXTRA[@]}" "${QARGS[@]}" \
     -serial "unix:$SOCK,server=on,wait=off" -serial null \
     2> "$WORK/trace.log" &
 QPID_BG=$!

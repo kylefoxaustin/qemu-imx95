@@ -120,5 +120,13 @@ QEMU=... KERNEL=Image DTB=... SM_ELF=m33_image.elf DISK=image.wic \
     '/mnt/host/g2d_ref /tmp/o; cd /tmp/o && sha256sum *.raw > /mnt/host/sums.txt'
 ```
 
+`--qemu-arg ARG` (repeatable) appends arguments to the QEMU command line, for
+example `--qemu-arg -global --qemu-arg driver=imx95.dpu,property=blit-timing,value=on`
+to run the guest with timed blit completion (the DPU's type name contains a
+dot, so the long `-global` form is needed).
+
+The expected hashes match in the guest for 113 of the 114 cases, with
+timed completion on or off; `scale_down_50x37` differs.
+
 `scripts/imx95-dpu-trace.py` decodes the trace: one block per blit with every
 blit unit's registers (`--summary`, `--diff`, `--blit N`, `--units fd9,bb9`).
