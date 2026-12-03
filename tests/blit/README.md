@@ -37,21 +37,24 @@ cases; the model skips YUV sources on FetchRot9.
 `run-convert.sh` validates the blit **colour-space converter** with the
 `g2d_convert.c` exerciser: it drives an `RGBA8888 -> YUYV` blit and back
 (`YUYV -> RGBA8888`) and checks the round trip reproduces the four quadrant
-colours (4:2:2 chroma subsampling is lossless in the flat interiors). A
-conversion routes the source through FetchDecode9 with the Store9 source-select
-reading the colour-space-converter output (`0xe100c == 0x06`); the model does the
-RGBA<->YUYV BT.601 conversion. `g2d_basic_test`'s own `YUY2->NV12` self-check is
-`#if G2D_OPENCL` and so is compiled out of the DPU build, which is why this needs
-its own exerciser.
+colours (4:2:2 chroma subsampling is lossless in the flat interiors).
+`g2d_basic_test`'s own `YUY2->NV12` self-check is `#if G2D_OPENCL` and so is
+compiled out of the DPU build, which is why this needs its own exerciser.
 
 `run-nv12.sh` + `g2d_nv12.c` extend the same idea to **NV12** (2-plane 4:2:0):
 RGBA->NV12 writes Y to Store9 plane 0 (BASEADDRESS0, 8bpp) and interleaved Cb,Cr
 to Store9 plane 1 (BASEADDRESS1, half-res); NV12->RGBA reads Y from FetchDecode9
 and the chroma plane from FetchEco9 (0xa0000). The RGBA->NV12->RGBA round trip
-reproduces the quadrant colours. The CSC dispatch picks the conversion by the
-src/dst bit-depths (32<->16 = YUYV, 32<->8 = NV12) and falls through to a plain
-copy when the formats match (so a stale CSC select can't swallow a copy). Other
-YUV formats (I420/YV12/YUYV variants) are not modelled.
+reproduces the quadrant colours.
+
+The model takes the direction of a conversion from the units that do it:
+FetchDecode9 converts a YUV source to RGB when its LAYERPROPERTY
+YUVCONVERSIONMODE [18:17] is set, and Store9 converts to a YUV destination when
+STORE9_CONTROL [17:16] is set. It handles the ten YUV formats libg2d-dpu
+offers (YUYV, UYVY, YVYU, VYUY, NV12, NV21, NV16, NV61, I420, YV12) as source
+and destination, with the full-range BT.601 conversion and the chroma
+interpolation and filtering fitted to silicon; `g2d_ref` (below) checks every
+one against board hashes.
 
 ## Scaling — `run-xform.sh`
 
@@ -59,9 +62,12 @@ YUV formats (I420/YV12/YUYV variants) are not modelled.
 exerciser (`g2d_scale_rot.c`, self-contained — inlined libg2d ABI, links
 straight against the rootfs `libg2d.so.2`) that drives a **2× upscale**
 (64×64 → 128×128, four solid colour quadrants) plus a 90° rotation, then reads
-the destination back and self-checks. The model detects an HScaler9/VScaler9 in
-the pipeline (pixengcfg CLKEN) and nearest-neighbour scales FetchDecode9's source
-rect to the Store9 destination rect; the harness asserts `SCALE: PASS`.
+the destination back and self-checks; the harness asserts `SCALE: PASS`. The
+model runs the HScaler9 and VScaler9 passes in the order the PIXENGCFG routing
+gives, each with the factor and output size from its own registers: enlarging
+interpolates linearly between pixel centres, shrinking is a box filter that
+weights each source pixel by its overlap. `g2d_ref` checks both against board
+hashes.
 
 Rotation is reported informationally here; `run.sh` checks it through
 `g2d_basic_test`. libg2d rotates in 16-line FetchRot9 strips, each with its own
