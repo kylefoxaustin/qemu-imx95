@@ -57,11 +57,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95NetcEmdio, IMX95_NETC_EMDIO)
  * not get PHY for emdio-0: addr 1" -> "No ethernet found"), which is what kept
  * U-Boot from having any network at all.
  *
+ * The 15x15 FRDM board has a second one at address 2 (ethphy1); both answer
+ * identically.
+ *
  * We present a generic auto-negotiated 1000BASE-T full-duplex PHY rather than
  * a YT8521: a vendor ID would pull in that vendor's init sequence, which pokes
  * extended registers we do not model. genphy is the honest, working choice.
  */
-#define C22_PHY_ADDR        1
+#define C22_PHY_ADDR        1       /* first clause-22 PHY */
+#define C22_NUM_PHYS        2       /* addresses 1 and 2 (FRDM: ethphy0/1) */
 
 #define C22_BMCR            0x00
 #define C22_BMSR            0x01
@@ -142,18 +146,36 @@ struct IMX95NetcEmdio {
     uint32_t data;
     uint32_t addr;
 
-    /* Writable registers of the clause-22 PHY at C22_PHY_ADDR. */
-    uint16_t c22_bmcr;
-    uint16_t c22_advertise;
-    uint16_t c22_ctrl1000;
+    /* Writable registers of the clause-22 PHYs at C22_PHY_ADDR + n. */
+    struct {
+        uint16_t bmcr;
+        uint16_t advertise;
+        uint16_t ctrl1000;
+    } c22[C22_NUM_PHYS];
 };
 
+/* Reset values of the writable clause-22 registers. */
+#define C22_BMCR_RESET      0x1140      /* autoneg on, 1000 Mb/s, full */
+#define C22_ADVERTISE_RESET 0x01e1      /* 100/10 full+half, 802.3 */
+#define C22_CTRL1000_RESET  0x0200      /* advertise 1000BASE-T full */
+
+static void c22_reset(IMX95NetcEmdio *s)
+{
+    int i;
+
+    for (i = 0; i < C22_NUM_PHYS; i++) {
+        s->c22[i].bmcr = C22_BMCR_RESET;
+        s->c22[i].advertise = C22_ADVERTISE_RESET;
+        s->c22[i].ctrl1000 = C22_CTRL1000_RESET;
+    }
+}
+
 /* Clause-22 register read for the generic 1 Gb copper PHY at address 1. */
-static uint16_t c22_phy_read(IMX95NetcEmdio *s, int reg)
+static uint16_t c22_phy_read(IMX95NetcEmdio *s, int phy, int reg)
 {
     switch (reg) {
     case C22_BMCR:
-        return s->c22_bmcr;
+        return s->c22[phy].bmcr;
     case C22_BMSR:
         return C22_BMSR_VALUE;
     case C22_PHYSID1:
@@ -161,11 +183,11 @@ static uint16_t c22_phy_read(IMX95NetcEmdio *s, int reg)
     case C22_PHYSID2:
         return C22_PHYSID2_VALUE;
     case C22_ADVERTISE:
-        return s->c22_advertise;
+        return s->c22[phy].advertise;
     case C22_LPA:
         return C22_LPA_VALUE;
     case C22_CTRL1000:
-        return s->c22_ctrl1000;
+        return s->c22[phy].ctrl1000;
     case C22_STAT1000:
         return C22_STAT1000_VALUE;
     case C22_ESTATUS:
@@ -175,18 +197,18 @@ static uint16_t c22_phy_read(IMX95NetcEmdio *s, int reg)
     }
 }
 
-static void c22_phy_write(IMX95NetcEmdio *s, int reg, uint16_t val)
+static void c22_phy_write(IMX95NetcEmdio *s, int phy, int reg, uint16_t val)
 {
     switch (reg) {
     case C22_BMCR:
         /* Self-clearing: reset and restart-autoneg complete immediately. */
-        s->c22_bmcr = val & ~(0x8000 | 0x0200);
+        s->c22[phy].bmcr = val & ~(0x8000 | 0x0200);
         break;
     case C22_ADVERTISE:
-        s->c22_advertise = val;
+        s->c22[phy].advertise = val;
         break;
     case C22_CTRL1000:
-        s->c22_ctrl1000 = val;
+        s->c22[phy].ctrl1000 = val;
         break;
     default:
         break;
@@ -270,15 +292,15 @@ static void emdio_do_ctl(IMX95NetcEmdio *s, uint32_t ctl)
      * ENETC_MDC_RA(regnum) into the same bits).
      */
     if (!(s->cfg & MDIO_CFG_ENC45)) {
-        if (port != C22_PHY_ADDR) {
+        if (port < C22_PHY_ADDR || port >= C22_PHY_ADDR + C22_NUM_PHYS) {
             s->cfg |= MDIO_CFG_RD_ER;   /* no clause-22 device here */
             s->data = 0xffff;
             return;
         }
         if (ctl & MDIO_CTL_READ) {
-            s->data = c22_phy_read(s, devad);
+            s->data = c22_phy_read(s, port - C22_PHY_ADDR, devad);
         } else {
-            c22_phy_write(s, devad, s->data & 0xffff);
+            c22_phy_write(s, port - C22_PHY_ADDR, devad, s->data & 0xffff);
         }
         return;
     }
@@ -355,9 +377,7 @@ static void emdio_realize(PCIDevice *pci_dev, Error **errp)
     IMX95NetcEmdio *s = IMX95_NETC_EMDIO(pci_dev);
     uint8_t *cfg = pci_dev->config;
 
-    s->c22_bmcr = 0x1140;        /* autoneg enable, 1000 Mb/s, full duplex */
-    s->c22_advertise = 0x01e1;   /* 100/10 full+half, 802.3 selector */
-    s->c22_ctrl1000 = 0x0200;    /* advertise 1000BASE-T full */
+    c22_reset(s);
 
     pci_set_word(cfg + PCI_VENDOR_ID, EMDIO_VENDOR_ID);
     pci_set_word(cfg + PCI_DEVICE_ID, EMDIO_DEVICE_ID);
@@ -372,6 +392,38 @@ static void emdio_realize(PCIDevice *pci_dev, Error **errp)
                      PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar0);
 }
 
+/* Sent only once a PHY register differs from its reset value. */
+static bool emdio_c22_needed(void *opaque)
+{
+    IMX95NetcEmdio *s = opaque;
+    int i;
+
+    for (i = 0; i < C22_NUM_PHYS; i++) {
+        if (s->c22[i].bmcr != C22_BMCR_RESET ||
+            s->c22[i].advertise != C22_ADVERTISE_RESET ||
+            s->c22[i].ctrl1000 != C22_CTRL1000_RESET) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_emdio_c22 = {
+    .name = TYPE_IMX95_NETC_EMDIO "/c22",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = emdio_c22_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(c22[0].bmcr, IMX95NetcEmdio),
+        VMSTATE_UINT16(c22[0].advertise, IMX95NetcEmdio),
+        VMSTATE_UINT16(c22[0].ctrl1000, IMX95NetcEmdio),
+        VMSTATE_UINT16(c22[1].bmcr, IMX95NetcEmdio),
+        VMSTATE_UINT16(c22[1].advertise, IMX95NetcEmdio),
+        VMSTATE_UINT16(c22[1].ctrl1000, IMX95NetcEmdio),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_emdio = {
     .name = TYPE_IMX95_NETC_EMDIO,
     .version_id = 1,
@@ -383,6 +435,10 @@ static const VMStateDescription vmstate_emdio = {
         VMSTATE_UINT32(data, IMX95NetcEmdio),
         VMSTATE_UINT32(addr, IMX95NetcEmdio),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_emdio_c22,
+        NULL
     },
 };
 
