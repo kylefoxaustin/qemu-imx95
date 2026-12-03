@@ -20,6 +20,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/pci/pci_bridge.h"
 #include "hw/pci/pci_host.h"
+#include "hw/pci-host/imx95_msi_remap.h"
 #include "qom/object.h"
 
 #define TYPE_IMX95_PCIE_ROOT_BUS "imx95-pcie-root-bus"
@@ -93,10 +94,25 @@ struct IMX95PCIEHost {
     uint32_t glue_regs[IMX95_PCIE_GLUE_REGS];
     bool ltssm_en;          /* gates the dbi link-up bit              */
 
-    /* Requester-ID -> stream-ID LUT (ACSCTRL latches the index). */
+    /*
+     * Requester-ID -> stream-ID LUT. DATA1/DATA2 are a staging pair: an
+     * ACSCTRL write with RWA loads entry ENLOC into it, one without commits
+     * it to entry ENLOC.
+     */
     uint32_t lut_data1[IMX95_PCIE_LUT_ENTRIES];
     uint32_t lut_data2[IMX95_PCIE_LUT_ENTRIES];
     uint32_t lut_index;
+    uint32_t lut_stage1;
+    uint32_t lut_stage2;
+
+    /*
+     * MSI DeviceID glue: DeviceID = (msi_ctrl_id << 6) | LUT stream ID.
+     * msi_its_frame is the CPU address of the ITS translation frame; 0
+     * disables the remap and the devices' DMA reaches system memory as is.
+     */
+    uint32_t msi_ctrl_id;
+    uint64_t msi_its_frame;
+    IMX95MSIRemap msi;
 };
 
 #endif /* IMX95_PCIE_H */

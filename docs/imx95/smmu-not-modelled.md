@@ -46,6 +46,19 @@ mode**: 13 IOMMU groups, `features 0x01f4deaf`, `ias 40` / `oas 36`
 [MEASURED — FRDM-IMX95-PRO]. Device addresses there are IOVAs and never equal
 physical addresses.
 
+**MSI DeviceIDs are a separate mapping and are modelled.** The stream IDs above
+are what the SMMU would see. The MSI glue between a PCIe-style controller and
+the GICv3 ITS builds the ITS DeviceID as `(controller ID << 6) | stream ID`
+(controller ID 0 = PCIe0, 1 = NETC, 2 = PCIe1), which is why the stock
+`msi-map` DeviceIDs differ from the `iommu-map` stream IDs (NETC `0x20..0x27`
+versus `0x60..0x67`, PCIe1 `0x18..0x1f` versus `0x98..0x9f`). QEMU's ITS uses
+the PCI requester ID as the DeviceID, so the machine applies the glue's mapping
+(`hw/pci-host/imx95_msi_remap.c`): from the IERB LDIDs for NETC, from the
+requester-ID LUT for the two HSIO controllers. The stock device tree needs no
+`msi-map` rewriting. The `iommu-map` entries stay and keep costing a roughly 10 s
+deferred-probe wait for the network and PCIe drivers; that is a known cost of
+not modelling the SMMU.
+
 ---
 
 ## 2. What qemu-imx95 does instead

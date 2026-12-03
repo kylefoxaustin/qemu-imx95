@@ -13,13 +13,13 @@
 # endpoint DMAs the virtqueue, and a 9p mount over it reads a host file. This
 # also proves the two controllers coexist (distinct bus names + PCI domains).
 #
-# The same two dtb adjustments pcie0 needs apply to pcie1's node (the 95 models
-# neither the SMMU nor the controller requester-ID->stream-ID LUT translation):
-#   - strip the iommu-map (no SMMU supplier, else the endpoint binds only after
-#     the 10 s deferred-probe timeout, outlasting this test's wait);
-#   - make the msi-map identity (QEMU's ITS keys on the raw requester-ID).
+# The stock EVK dtb is used unmodified. Its msi-map turns the requester ID into
+# the DeviceID (controller ID << 6 | LUT stream ID), which the model applies via
+# the controller's requester-ID LUT, and its iommu-map stays: the SMMU is not
+# modelled, so the endpoint binds only after the 10 s deferred-probe timeout and
+# the init script below waits for it.
 #
-# Required (override via env): QEMU, KBUILD (Image + base dtb + dtc), SM_ELF.
+# Required (override via env): QEMU, KBUILD (Image + base dtb), SM_ELF.
 # SKIPs if any is missing.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +30,6 @@ KBUILD=${KBUILD:-$HOME/Documents/linux-imx95-build}
 SM_ELF=${SM_ELF:-${SMELF:-$HOME/Documents/nxp/sources/imx-sm/build/mx95evk/m33_image.elf}}
 IMAGE=${IMAGE:-$KBUILD/arch/arm64/boot/Image}
 BASE_DTB=${BASE_DTB:-$KBUILD/arch/arm64/boot/dts/freescale/imx95-19x19-evk.dtb}
-DTC=${DTC:-$KBUILD/scripts/dtc/dtc}
 INITRD=${INITRD:-$ROOT/tests/busybox-initramfs/busybox-initramfs.cpio.gz}
 TMO=${TMO:-130}
 
@@ -38,7 +37,6 @@ skip() { echo "SKIP: $*"; exit 0; }
 [ -x "$QEMU" ]     || skip "no QEMU ($QEMU)"
 [ -e "$IMAGE" ]    || skip "no kernel Image ($IMAGE)"
 [ -e "$BASE_DTB" ] || skip "no base dtb ($BASE_DTB)"
-[ -x "$DTC" ]      || skip "no dtc ($DTC)"
 [ -e "$SM_ELF" ]   || skip "no SM firmware ($SM_ELF)"
 [ -e "$INITRD" ]   || skip "no busybox initramfs ($INITRD)"
 
@@ -47,31 +45,6 @@ LOG="$WORK/serial.log"
 SHARE="$WORK/share"; mkdir -p "$SHARE"
 MARK="PCIE1_9P_HOSTFILE_$$"
 echo "$MARK" > "$SHARE/hostfile.txt"
-
-# Patch the pcie1 node: drop iommu-map, make msi-map identity.
-"$DTC" -I dtb -O dts "$BASE_DTB" > "$WORK/evk.dts" 2>/dev/null
-python3 - "$WORK/evk.dts" "$WORK/patched.dts" <<'PY'
-import sys, re
-t = open(sys.argv[1]).read()
-i = t.index('pcie@4c380000'); b = t.index('{', i)
-depth, j = 0, b
-while True:
-    c = t[j]
-    if c == '{': depth += 1
-    elif c == '}':
-        depth -= 1
-        if depth == 0: break
-    j += 1
-body = t[b:j]
-body = re.sub(r'\n\s*iommu-map(-mask)? = <[^;]*>;', '', body)
-m = re.search(r'msi-map = <0x0 (0x[0-9a-f]+) ', body)
-its = m.group(1) if m else '0x98'
-body = re.sub(r'msi-map = <[^;]*>;', f'msi-map = <0x0 {its} 0x0 0x10000>;', body)
-t = t[:b] + body + t[j:]
-open(sys.argv[2], 'w').write(t)
-PY
-"$DTC" -I dts -O dtb -o "$WORK/patched.dtb" "$WORK/patched.dts" 2>/dev/null \
-    || { echo "FAIL: dtc could not rebuild the patched dtb"; exit 1; }
 
 STAGE="$WORK/root"; mkdir -p "$STAGE"
 zcat "$INITRD" | (cd "$STAGE" && cpio -idmu 2>/dev/null)
@@ -83,7 +56,11 @@ cat > "$STAGE/init" <<INIT
 /bin/busybox --install -s /bin 2>/dev/null
 exec > /dev/console 2>&1
 echo "=== PCIE1 ==="
-sleep 8
+i=0
+while [ \$i -lt 60 ] && [ ! -e /sys/bus/pci/devices/0001:01:00.0/driver ]; do
+    sleep 1; i=\$((i+1))
+done
+sleep 3
 echo "pci-devices: \$(ls /sys/bus/pci/devices 2>/dev/null | tr '\n' ' ')"
 echo "endpoint: drv=\$(readlink /sys/bus/pci/devices/0001:01:00.0/driver 2>/dev/null | sed 's#.*/##')"
 echo "virtio: \$(ls /sys/bus/virtio/devices 2>/dev/null)"
@@ -98,7 +75,7 @@ chmod +x "$STAGE/init"
 ( cd "$STAGE" && find . | cpio -o -H newc 2>/dev/null | gzip ) > "$WORK/initrd.gz"
 
 timeout -k 5 "$TMO" "$QEMU" -M imx95-19x19-evk -m 2G -display none \
-  -kernel "$IMAGE" -dtb "$WORK/patched.dtb" -initrd "$WORK/initrd.gz" \
+  -kernel "$IMAGE" -dtb "$BASE_DTB" -initrd "$WORK/initrd.gz" \
   -append "console=ttyLP0,115200 cpuidle.off=1 rdinit=/init" \
   -device loader,file="$SM_ELF",cpu-num=6 \
   -device virtio-9p-pci,bus=imx95-pcie1,fsdev=fs0,mount_tag=hostshare \

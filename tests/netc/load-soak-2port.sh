@@ -68,7 +68,7 @@ OUTDIR=$ROOT/build/netc-2port-soak-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUTDIR"
 WORK=$(mktemp -d)
 
-# --- patched DTB: both ports fixed-link + identity msi-map ---
+# --- patched DTB: both ports fixed-link ---
 "$DTC" -I dtb -O dts "$DTB" >"$WORK/base.dts" 2>/dev/null
 python3 "$HERE/patch-dtb.py" "$WORK/base.dts" >"$WORK/netc.dts"
 "$DTC" -I dts -O dtb -o "$OUTDIR/netc.dtb" "$WORK/netc.dts" 2>/dev/null

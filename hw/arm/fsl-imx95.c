@@ -466,7 +466,7 @@ static bool fsl_imx95_install_unimplemented(FslImx95State *s, Error **errp)
             /* netc pcie ecam0 (0x4ca00000) is now a real gpex host (v2.x). */
             /* netc pcie ecam1 (0x4cb00000, EMDIO domain) is a real gpex host
              * below (Path B: the AQR c45 PHY behind the EMDIO). */
-            { 0x4cde0000, 64 * KiB }, /* netc-blk-ctrl ierb */
+            /* netc-blk-ctrl ierb (0x4cde0000) is imx95.netc-ierb below. */
             { 0x4cdf0000, 64 * KiB }, /* netc-blk-ctrl prb */
             /* gpu@4d900000 -> imx95.mali (registration-tier GPU_ID) below */
             /* 0x4ab00000 neutron npu -> imx95.neutron (rproc + mailbox) below */
@@ -1645,6 +1645,37 @@ static const MemoryRegionOps fsl_imx95_bbnsm_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * MSI DeviceID of a NETC PCI function. The NETC MSI glue forms
+ * (controller ID 1 << 6) | stream ID, and the stream ID of a function is
+ * 0x20 | its LDID from the IERB (RM, NETC IERB FAUXR; Linux imx95_ierb_init()
+ * programs them). Only the integrated-endpoint bus has them: the gpex root
+ * device at devfn 31.0 and anything else gets no mapping.
+ */
+static bool imx95_netc_msi_map(void *opaque, uint16_t rid, uint32_t *devid)
+{
+    FslImx95State *s = opaque;
+    uint32_t ldid;
+
+    if (PCI_BUS_NUM(rid) != 0 ||
+        !imx95_netc_ierb_ldid(s->netc_ierb, rid & 0xff, &ldid)) {
+        return false;
+    }
+    *devid = (1 << 6) | 0x20 | ldid;
+    return true;
+}
+
+static AddressSpace *imx95_netc_dma_iommu(PCIBus *bus, void *opaque, int devfn)
+{
+    FslImx95State *s = opaque;
+
+    return &s->netc_dma_as;
+}
+
+static const PCIIOMMUOps imx95_netc_iommu_ops = {
+    .get_address_space = imx95_netc_dma_iommu,
+};
+
 static void fsl_imx95_realize(DeviceState *dev, Error **errp)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
@@ -1904,6 +1935,27 @@ static void fsl_imx95_realize(DeviceState *dev, Error **errp)
         }
 
         s->netc_pcie_bus = PCI_HOST_BRIDGE(pcie)->bus;
+
+        /*
+         * IERB (0x4cde0000): keeps the function LDIDs Linux programs. They
+         * feed the MSI DeviceID below, so the DMA of every NETC function goes
+         * through an upstream container whose ITS doorbell rewrites the
+         * requester ID. This has to be in place before the first function
+         * realizes: a PCI device picks its DMA address space then.
+         */
+        s->netc_ierb = IMX95_NETC_IERB(qdev_new(TYPE_IMX95_NETC_IERB));
+        object_property_add_child(OBJECT(s), "netc-ierb",
+                                  OBJECT(s->netc_ierb));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(s->netc_ierb), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(s->netc_ierb), 0, 0x4cde0000);
+
+        imx95_msi_remap_init(&s->netc_msi, OBJECT(s), "imx95-netc",
+                             fsl_imx95_memmap[FSL_IMX95_GIC_ITS].addr +
+                             ITS_CONTROL_SIZE, imx95_netc_msi_map, s);
+        address_space_init(&s->netc_dma_as,
+                           imx95_msi_remap_upstream(&s->netc_msi),
+                           "imx95-netc-dma");
+        pci_setup_iommu(s->netc_pcie_bus, &imx95_netc_iommu_ops, s);
 
         /*
          * ENETC PFs (PCI 1131:e101). Three station interfaces at the devfns the
@@ -3627,9 +3679,10 @@ static void fsl_imx95_realize(DeviceState *dev, Error **errp)
             int irq_base;
             const char *bus_name;
             uint32_t domain;
+            uint32_t msi_ctrl_id;       /* MSI glue controller ID */
         } pcie_cfg[] = {
-            { 0x4c300000, 0x4c360000, 0x4c340000, 306, "imx95-pcie",  0 },
-            { 0x4c380000, 0x4c3e0000, 0x4c3c0000, 312, "imx95-pcie1", 1 },
+            { 0x4c300000, 0x4c360000, 0x4c340000, 306, "imx95-pcie",  0, 0 },
+            { 0x4c380000, 0x4c3e0000, 0x4c3c0000, 312, "imx95-pcie1", 1, 2 },
         };
         int n, pin;
 
@@ -3639,6 +3692,11 @@ static void fsl_imx95_realize(DeviceState *dev, Error **errp)
 
             qdev_prop_set_string(pcie, "bus-name", pcie_cfg[n].bus_name);
             qdev_prop_set_uint32(pcie, "domain-nr", pcie_cfg[n].domain);
+            qdev_prop_set_uint32(pcie, "msi-ctrl-id",
+                                 pcie_cfg[n].msi_ctrl_id);
+            qdev_prop_set_uint64(pcie, "msi-its-frame",
+                                 fsl_imx95_memmap[FSL_IMX95_GIC_ITS].addr +
+                                 ITS_CONTROL_SIZE);
             if (!sysbus_realize_and_unref(psbd, errp)) {
                 return;
             }

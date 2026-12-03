@@ -15,9 +15,9 @@ PF brought up via a fixed-link `10gbase-r` node (no real Aquantia PHY / EMDIO):
 - `patch-dtb.py` — rewrites the decompiled base DTS so **both** `ethernet@0,0`
   and `ethernet@8,0` are enabled with a fixed MAC + `fixed-link`, with the
   efuse-nvmem MAC cells removed; preserves each node's real `reg`/`clocks`/
-  `phandle` so it works on either board's DTS. Also rewrites the NETC `msi-map`
-  to ITS identity. See the header comment for why a text splice (not
-  `fdtoverlay`) and the phandle-agnostic `msi-map` match.
+  `phandle` so it works on either board's DTS. It leaves the `msi-map` and
+  `iommu-map` alone. See the header comment for why a text splice (not
+  `fdtoverlay`).
 - `run.sh` — single-port probe demo: decompiles the base DTB, applies
   `patch-dtb.py`, recompiles with the kernel `scripts/dtc/dtc`, and boots QEMU
   with one `-nic`, printing the ENETC probe lines.
@@ -117,10 +117,18 @@ deterministically by `tests/qtest/fsl-enetc-test.c` instead:
 - The PF is wired with `qemu_configure_nic_device(..., match_default=true)`, so
   attach a backend with `-nic user,model=fsl-enetc` (a bare `-netdev` is not
   matched; use `-nic`).
-- `patch-dtb.py` also rewrites the NETC `pcie@4ca00000` `msi-map` to identity
-  (RID -> DeviceID 1:1). The BSP remaps RIDs to DeviceID 0x6x, but QEMU's ITS
-  uses the PCI requester-ID directly as the DeviceID, so the BSP remap would
-  leave the ITS without a matching device entry and drop every MSI.
+- The stock `msi-map` works unmodified. QEMU's ITS takes the PCI requester ID
+  as the DeviceID, but the SoC's MSI glue builds it as
+  `(controller ID << 6) | stream ID` (NETC: controller 1, stream ID
+  `0x20 | LDID`, LDID from the IERB at `0x4cde0000`). The machine applies that
+  mapping to the NETC functions' MSIs (`hw/pci-host/imx95_msi_remap.c`), so the
+  DT's `0x60..0x67` DeviceIDs match.
+- The stock DTB (no patching) already brings up ENETC0 (1G, PHY at EMDIO
+  address 1) and ENETC2 (10G, AQR113C at address 8) with working traffic over
+  `-nic user`; the MACs come from the `-nic` backends. `patch-dtb.py` is only
+  needed for ENETC1, which has no PHY on the EVK, and for fixed-link tests.
+  `patch-dtb-real10g.py` is therefore only a convenience (fixed MACs plus the
+  real 10G chain); the stock DTB does the same.
 - The guest must program a non-zero MAC (`ip link set eth0 address ...`); the
   BSP normally pulls it from an efuse nvmem that is absent under emulation.
 

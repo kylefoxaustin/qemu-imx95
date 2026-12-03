@@ -21,8 +21,9 @@
 #   ./run-2port.sh frdm       # 15x15 FRDM dtb (its native 1G+1G config)
 #   ./run-2port.sh evk
 #
-# patch-dtb.py enables ethernet@0,0 + ethernet@8,0 as fixed-link (no PHY/MDIO)
-# and rewrites the NETC msi-map to ITS identity; see that script for why. The
+# patch-dtb.py enables ethernet@0,0 + ethernet@8,0 as fixed-link (no PHY/MDIO);
+# the msi-map is left as the stock DT has it (the model applies the MSI
+# DeviceID mapping itself). The
 # initramfs is assembled on the fly from the default busybox (which already has
 # ip / ping / unshare / nsenter) - no extra binaries fetched.
 #
@@ -65,7 +66,7 @@ fi
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# --- patched DTB: both ports enabled (fixed-link) + identity msi-map ---
+# --- patched DTB: both ports enabled (fixed-link) ---
 "$DTC" -I dtb -O dts "$DTB" >"$WORK/base.dts" 2>/dev/null
 python3 "$HERE/patch-dtb.py" "$WORK/base.dts" >"$WORK/netc.dts"
 "$DTC" -I dts -O dtb -o "$WORK/netc.dtb" "$WORK/netc.dts" 2>/dev/null

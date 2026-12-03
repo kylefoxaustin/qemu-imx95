@@ -775,8 +775,8 @@ HTTP-client→cesanta.com) — external-host deps, not deterministic offline ora
 The peripheral harness emits the i.MX91 sweep's shared `SOAK:` markers (keys:
 `storage-emmc`, `m95-net-enetc`, `usb-enum`, `usb-bulk`, `gpio`, `i2c-scan`,
 `i2c-rw`, `rtc`, `watchdog`, `audio-micfil-capture`) so the 91 and 95 dashboards
-are diff-able. The net boot reuses `tests/netc/patch-dtb.py` (fixed MAC +
-identity msi-map) so the ENETC ports probe; usb attaches on `usb-bus.0` (the
+are diff-able. The net boot reuses `tests/netc/patch-dtb.py` (fixed-link +
+fixed MAC; the `msi-map` is stock) so the ENETC ports probe; usb attaches on `usb-bus.0` (the
 ChipIdea EHCI host — the DWC3 xHCI roothub does not enumerate cold-plug). The
 audio item stages the `snd-soc-*` modules from the booted kernel's own build
 tree (vermagic matches) with a self-contained static libasound + ALSA config.

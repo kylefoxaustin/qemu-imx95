@@ -39,7 +39,7 @@ done
 
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 
-# --- patched dtb: ENETC ports as fixed-link + identity msi-map (so they probe) ---
+# --- patched dtb: ENETC ports as fixed-link (so they probe) ---
 # One dtb for both sides. The per-side distinct MAC (a shared MAC across the two
 # ends of a point-to-point link breaks L2) comes from -nic mac= below - the
 # model seeds it into the ENETC SI primary-MAC register - not from the dtb.
