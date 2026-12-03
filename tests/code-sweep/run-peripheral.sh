@@ -106,8 +106,8 @@ head -c 262144 /dev/urandom > "$TFTPDIR/netpayload.bin" 2>/dev/null \
 sha256sum "$TFTPDIR/netpayload.bin" | awk '{print $1}' > "$TFTPDIR/netpayload.sha"
 echo "=== eMMC: ${EMMC_MB}M ext4 ready; NIC: -nic user (host=10.0.2.2, tftp on) ==="
 
-# ---- patched dtb so the ENETC ports actually probe (fixed MAC + identity
-#      msi-map; the stock nvmem MAC never resolves under emulation). Reuse the
+# ---- patched dtb so the ENETC ports actually probe (fixed-link + fixed
+#      MAC; the stock nvmem MAC never resolves under emulation). Reuse the
 #      netc test's splice; fall back to the stock dtb if dtc/patch are absent. --
 DTB_USE="$DTB"
 NETC_PATCH="$ROOT/tests/netc/patch-dtb.py"
@@ -115,7 +115,7 @@ if [ -x "$DTC" ] && [ -f "$NETC_PATCH" ] && command -v python3 >/dev/null; then
     if "$DTC" -I dtb -O dts "$DTB" > "$WORK/base.dts" 2>/dev/null \
        && python3 "$NETC_PATCH" "$WORK/base.dts" > "$WORK/netc.dts" 2>/dev/null \
        && "$DTC" -I dts -O dtb -o "$WORK/netc.dtb" "$WORK/netc.dts" 2>/dev/null; then
-        DTB_USE="$WORK/netc.dtb"; echo "=== dtb: ENETC ports patched (fixed MAC + identity msi-map) ==="
+        DTB_USE="$WORK/netc.dtb"; echo "=== dtb: ENETC ports patched ==="
     fi
 fi
 

@@ -13,11 +13,9 @@
 # clocks / phandle are preserved from the base tree, so the same script works
 # on either board's decompiled DTS.
 #
-# It also rewrites the NETC pcie@4ca00000 msi-map to identity (RID -> DeviceID
-# 1:1, spanning all RIDs). The BSP remaps RIDs to DeviceID 0x6x, but QEMU's
-# GICv3 ITS uses the PCI requester-ID directly as the DeviceID, so the BSP remap
-# leaves the ITS with no matching device entry and every ENETC MSI is silently
-# dropped. The single identity entry covers both ports (RID 0x0 and 0x40).
+# It does not touch the msi-map or iommu-map: the model applies the SoC's MSI
+# DeviceID mapping ((controller ID << 6) | stream ID, stream ID = 0x20 | LDID
+# from the IERB), so the stock map is what the guest needs.
 #
 # The bus-1 EMDIO ECAM (pcie@4cb00000) and any 10G ethernet@10,0 are left as the
 # base tree has them: those PCI functions have no backing device in the model,
@@ -25,7 +23,7 @@
 # reset-gpios) stay inert. No need to touch them.
 #
 # Why a Python splice and not fdtoverlay: fdtoverlay cannot delete properties
-# (the nvmem-cells) or rewrite the msi-map, and the host may not ship fdtoverlay
+# (the nvmem-cells) and the host may not ship fdtoverlay
 # at all. We edit the decompiled DTS text and recompile with the kernel's dtc.
 #
 # Usage:
@@ -92,33 +90,12 @@ def rewrite_port(s, unit, mac, speed, phy_mode):
     return s[:i] + '\n'.join(L) + s[j:]
 
 
-# The NETC pcie@4ca00000 msi-map (8 entries, RID -> <its>/DeviceID 0x6x).
-# Matched by structure rather than a verbatim string for portability:
-#  - dtc versions differ in hex formatting ("0x0"/"0x1" vs "0x00"/"0x01"), and
-#  - the ITS phandle is assigned per-DTB (e.g. 0x85 on the 19x19 EVK build,
-#    0x79 on the 15x15 FRDM build), so it must not be hardcoded.
-# We anchor on the unique NETC signature - the first entry mapping to DeviceID
-# 0x60 and the last to 0x67 via the *same* phandle - capturing that phandle
-# (group 1, required to repeat by the \1 backref so other PCIe msi-maps on the
-# board, which use DeviceID bases 0x10/0x98, can't match) and spanning the
-# middle entries with [^>]*. Replaced with a single identity entry over all RIDs
-# (covers all three ports: RID 0x0, 0x40, 0x80), reusing the captured ITS phandle.
-OLD_MSI_MAP = re.compile(
-    r'msi-map = <0x0+ (0x[0-9a-f]+) 0x60 0x0*1 [^>]*\1 0x67 0x0*1>;')
-NEW_MSI_MAP = r'msi-map = <0x0 \g<1> 0x0 0x10000>;'
-
-
 def main():
     src = sys.argv[1] if len(sys.argv) > 1 else '/dev/stdin'
     s = open(src).read()
 
     for unit, (mac, speed, phy_mode) in PORT_CFG.items():
         s = rewrite_port(s, unit, mac, speed, phy_mode)
-
-    s, n = OLD_MSI_MAP.subn(NEW_MSI_MAP, s)
-    if n != 1:
-        sys.exit('error: NETC msi-map not matched once (got %d; phandle '
-                 'renumbered or layout changed?)' % n)
 
     sys.stdout.write(s)
 
