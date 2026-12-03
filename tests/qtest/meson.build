@@ -262,7 +262,7 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_XLNX_ZYNQMP_ARM') ? ['xlnx-can-test', 'fuzz-xlnx-dp-test'] : []) + \
   (config_all_devices.has_key('CONFIG_XLNX_VERSAL') ? ['xlnx-canfd-test', 'xlnx-versal-trng-test'] : []) + \
   (config_all_devices.has_key('CONFIG_FLEXCAN') ? ['flexcan-test'] : []) + \
-  (config_all_devices.has_key('CONFIG_FSL_ENETC') ? ['fsl-enetc-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_FSL_ENETC') ? ['fsl-enetc-test', 'imx95-msi-remap-test'] : []) + \
   (config_all_devices.has_key('CONFIG_IMX95_JPEG') ? ['imx95-jpeg-test'] : []) + \
   (config_all_devices.has_key('CONFIG_IMX95_DPU') ? ['imx95-blit-test', 'imx95-vmstate-test'] : []) + \
   (config_all_devices.has_key('CONFIG_IMX95_NEOISP') ? ['imx95-neoisp-test'] : []) + \
