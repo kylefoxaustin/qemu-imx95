@@ -29,7 +29,7 @@ What a result cell is worth, since they are not alike: a `PASS (qtest)` was obse
 | FlexSPI + serial NOR | A | PASS (boot) | JEDEC + read; boots from real flash contents |
 | LPUART x8 | A | PASS (boot) | Console on ttyLP0; LPUART3 RX-DMA drives the UART interconnect |
 | DPU display + compositing | A | HARNESS (operator-run) | FetchLayer/FrameGen scanout, LayerBlend compositing, six-Tux boot logo |
-| DPU 2D blit engine | A | PASS (qtest) | copy/fill/Porter-Duff blend/scale/rotate/CSC compute to guest memory |
+| DPU 2D blit engine | A | PASS (qtest) | copy/fill/blend/scale/rotate/warp/YUV and CSC compute to guest memory; 113 of 114 libg2d reference blits byte-identical to a board (harness, not CI); optional timed completion (blit-timing) |
 | LVDS (LDB) display output | A | HARNESS (operator-run) | dpu95 binds LVDS-1, panel scanout |
 | SAI3 + WM8962 playback | A | ✗ BROKEN (model) · HARNESS (operator-run) | ✗ **any rate other than 48 kHz - run-playback.sh fails its 16 kHz leg:** a non-default rate never reaches the SAI: the guest opens the PCM at an exact 16000 (ALSA rejects an inexact rate, and the frame count is delivered) and the codec still announces ADDITIONAL_CONTROL_3=0x0010 -> 48000, so TX is enabled on a rate no codec ever announced and the 2 s stream does not take 2 s to drain. At 48 kHz the SAI's hardcoded fallback EQUALS the right answer, so the passing leg proves less than it looks (see Known broken, `tests/audio/README.md#a-non-default-rate-never-reaches-the-sai`); otherwise: square wave -> eDMA -> SAI FIFO -> wav byte-checked at 48 kHz |
 | MICFIL PDM capture | A | HARNESS (operator-run) | real PDM samples to userspace |

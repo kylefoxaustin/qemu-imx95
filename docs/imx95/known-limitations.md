@@ -499,24 +499,44 @@ recorded here so the scope is explicit rather than surprising.
   from scratch.
 
 - **DPU 2D blit — ROP9 raster ops (deferred by consumer-touched-fields).** The
-  blit engine models fill, copy, Porter-Duff alpha-blend, nearest-neighbour
-  scale, rotate and CSC (qtested). It does **not** model ROP9 raster ops
-  (AND/OR/XOR of source with destination): the mainline `dpu95-blit` driver
-  leaves `ROP9_CONTROL` at its reset (passthrough), which a plain copy already
-  represents correctly, and **no in-tree consumer programs a raster op**. The
-  `ROP9_CONTROL` op-code encoding is RM-only (absent from the driver headers),
-  so modelling it from a guessed layout would risk *breaking* the working
-  passthrough/copy path for zero observable gain. Left at passthrough on
-  purpose.
+  blit engine models fill, copy, the Porter-Duff blends, global and
+  premultiplied alpha, rotation and flips, scaling, warp, and the RGB and YUV
+  formats `libg2d-dpu` offers (see the next entry). It does **not** model ROP9
+  raster ops (AND/OR/XOR of source with destination): neither the mainline
+  `dpu95-blit` driver nor `libg2d-dpu` programs a raster op; both leave
+  `ROP9_CONTROL` at pass-through, which a plain copy already represents. A
+  non-pass-through `ROP9_CONTROL` is logged as unimplemented. With no consumer
+  and no silicon output to compare against, a raster-op model could not be
+  verified. Left at pass-through on purpose.
 
-- **DPU 2D blit — `g2d` userspace end-to-end: DONE (this entry is kept for the
-  one remaining gap).** No longer a ceiling: stock NXP `g2d_basic_test` drives
-  `libg2d-dpu` over `/dev/dri/renderD128` and its `g2d_copy`, `g2d_cache_op` and
-  Porter-Duff self-checks pass against the modelled blit engine
-  (`tests/blit/run.sh`), with 2x-upscale+rotate, RGBA<->YUYV and RGBA<->NV12
-  exercisers alongside. What is still absent is the `linux-dmabuf` import the GL
-  renderer needs (no GPU), so the Wayland `g2d` test must use the `wl_shm` path;
-  and the non-NV12 YUV formats (I420/YV12/...) are not modelled.
+- **DPU 2D blit — verified against silicon for what `libg2d-dpu` drives; four
+  gaps remain.** The blit arithmetic (blending, format conversion, YUV
+  conversion and chroma filtering, scaling, warp) was fitted to an i.MX 95
+  board with the same `libg2d-dpu` release. `tests/blit/g2d_ref.c` runs 114
+  reference blits and 113 give the same bytes as the board (hashes in
+  `tests/blit/g2d-ref-expected.txt`). The NXP samples `g2d_basic_test`,
+  `g2d_dmabuf_blit_test`, `g2d_yuv_test`, `g2d_dpu_warp_dewarp_test`,
+  `g2d_wayland_shm_test` and `g2d_wayland_cf_test` behave as on the board
+  (`g2d_wayland_dmabuf_test` crashes on both). The remaining gaps:
+  - **`scale_down_50x37`** differs by one code in three samples: the scaler
+    resolves rounding ties in a shrink differently, and the rule was not found.
+  - **YUV sources on FetchRot9** — rotation by 90/270 degrees or warp of a YUV
+    source — are skipped and logged under `-d unimp`. `g2d_basic_test` only
+    times these cases, so it reports nothing.
+  - **Warp at 4K** (`g2d_dpu_warp_dewarp_test` mode 3) has not been compared
+    with the board.
+  - **The GStreamer G2D elements do not register in the guest.** They look for
+    `/sys/devices/soc0`, which `drivers/soc/imx/soc-imx9.c` creates from the
+    reply to the `IMX_SIP_GET_SOC_INFO` SMC (`0xc2000006`). Nothing answers
+    that SMC on a direct kernel boot. With a userspace shim that supplies the
+    SoC ID, the four `imxvideoconvert_g2d` test pipelines give the same output
+    as on the board.
+
+  Further unmodelled settings that no tested client uses (scaler start phase,
+  nearest-neighbour filter mode, YUV modes other than full-range BT.601,
+  sequencer error halt) are listed in `docs/system/arm/imx95-evk.rst`. Weston's
+  G2D renderer needs the Mali GPU driver (section 3), so Weston runs with the
+  pixman renderer.
 
 - **OCOTP fuse nvmem — MAC via DT workaround (ELE-gated).** The FSB fuse shadow
   is seeded with real NXP-OUI MACs, but the `fsl,imx95-ocotp` nvmem driver

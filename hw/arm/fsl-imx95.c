@@ -554,6 +554,8 @@ static bool fsl_imx95_install_unimplemented(FslImx95State *s, Error **errp)
         static const int dpu_irqsteer_line2[4] = { 192, 198, 201, 202 };
         /* 2D blit completion: ComCtrl SW0..3 -> irqsteer lines 1..4 (dtsi). */
         static const int blit_irqsteer_line[4] = { 1, 2, 3, 4 };
+        /* Store9 shadow load, frame complete, sequence complete (dtsi). */
+        static const int store9_irqsteer_line[3] = { 448, 449, 450 };
         DeviceState *dpu = qdev_new("imx95.dpu");
         int i;
 
@@ -574,6 +576,10 @@ static bool fsl_imx95_install_unimplemented(FslImx95State *s, Error **errp)
         for (i = 0; i < 4; i++) {
             sysbus_connect_irq(SYS_BUS_DEVICE(dpu), 8 + i,
                 qdev_get_gpio_in(irqsteer, dpu_irqsteer_line2[i]));
+        }
+        for (i = 0; i < 3; i++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dpu), 12 + i,
+                qdev_get_gpio_in(irqsteer, store9_irqsteer_line[i]));
         }
     }
 

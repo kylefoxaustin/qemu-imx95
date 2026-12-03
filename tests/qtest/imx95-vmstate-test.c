@@ -208,6 +208,39 @@ static void test_dpu_state_survives_migration(void)
     g_free(path);
 }
 
+/*
+ * A command sequencer stalled on a SYNC, with a WRITE waiting behind it in the
+ * FIFO, is restored stalled: the write runs when the awaited ComCtrl event
+ * (SW0, event 54 = status bank 1 bit 22) arrives on the restored machine.
+ */
+static void test_dpu_stalled_sequencer_survives_migration(void)
+{
+    QTestState *src, *dst;
+    char *path = g_strdup_printf("%s/imx95-vmstate-dpu-cs.img",
+                                 g_get_tmp_dir());
+
+    src = qtest_initf("-machine imx95-19x19-evk -accel qtest");
+    qtest_writel(src, DPU_BASE + BLIT_CMDSEQ_HIF, 0x20000100 | 54);
+    qtest_writel(src, DPU_BASE + BLIT_CMDSEQ_HIF,
+                 (BLIT_HIF_OP_WRITE << 24) | 1);
+    qtest_writel(src, DPU_BASE + BLIT_CMDSEQ_HIF, FD9_BASEADDRESS0);
+    qtest_writel(src, DPU_BASE + BLIT_CMDSEQ_HIF, PAT_BURST_W0);
+    g_assert_cmphex(qtest_readl(src, DPU_BASE + FD9_BASEADDRESS0), ==, 0);
+
+    migrate_to_file(src, path);
+    qtest_quit(src);
+    dst = restore_from_file(path);
+
+    g_assert_cmphex(qtest_readl(dst, DPU_BASE + FD9_BASEADDRESS0), ==, 0);
+    qtest_writel(dst, DPU_BASE + 0x1018, 1u << 22);   /* ComCtrl PRESET1 */
+    g_assert_cmphex(qtest_readl(dst, DPU_BASE + FD9_BASEADDRESS0), ==,
+                    PAT_BURST_W0);
+
+    qtest_quit(dst);
+    unlink(path);
+    g_free(path);
+}
+
 /* The Neutron NPU, settled (IDLE): clock-on, mailbox and carveout registers. */
 static void test_neutron_state_survives_migration(void)
 {
@@ -246,6 +279,8 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/imx95/vmstate/dpu", test_dpu_state_survives_migration);
+    qtest_add_func("/imx95/vmstate/dpu-stalled-sequencer",
+                   test_dpu_stalled_sequencer_survives_migration);
     qtest_add_func("/imx95/vmstate/neutron",
                    test_neutron_state_survives_migration);
     return g_test_run();
