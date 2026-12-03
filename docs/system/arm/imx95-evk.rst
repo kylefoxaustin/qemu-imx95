@@ -491,13 +491,16 @@ Caveats
     pseudo-random input), the four GStreamer test pipelines and the
     ``g2d_wayland_shm_test`` and ``g2d_wayland_cf_test`` programs behave as on
     the board; ``g2d_wayland_dmabuf_test`` crashes on both.
-  - Not modelled, and logged when a client asks for it: ROP9 operations
-    (libg2d only uses the pass-through), YUV conversion modes other than
-    full-range BT.601, YUV sources on the rotate/warp fetch unit, blend
-    combined with scaling, the scaler start phase and its nearest-neighbour
-    filter, the colour, constant and min/max/subtract blend settings (no
-    silicon data), error halt of the sequencer, and 4K warp. Blur is
-    accepted and ignored, as on the board.
+  - Not modelled, and logged under ``-d unimp`` when a client asks for it:
+    ROP9 operations other than the pass-through (the only one libg2d uses),
+    YUV conversion modes other than full-range BT.601 (converted as BT.601),
+    YUV sources on the rotate/warp fetch unit (skipped), blend combined with
+    scaling (scaled without blending) and the scaler start phase. Modelled
+    but not compared with silicon, because libg2d does not use them: the
+    scaler's nearest-neighbour filter and the constant-colour, min/max and
+    subtract blend settings. Warp at 4K has not been compared either, and the
+    sequencer's error halt is not modelled. Blur is accepted and ignored, as
+    on the board.
 
   By default a blit completes inside the ``STORE9_START`` register write. The
   device property ``blit-timing`` (set with

@@ -1778,11 +1778,9 @@ static void imx95_blit_rotate(IMX95DPUState *s, uint32_t dbpp)
         !imx95_blit_store_format(s, dbpp, &df) ||
         (dpu_r(s, BLIT_FR9_LAYERPROPERTY0) & BLIT_LP_YUVCONV) ||
         ((dpu_r(s, BLIT_STORE9_CONTROL) >> 16) & 3)) {
-        if (s->trace) {
-            qemu_log("imx95-dpu: blit FetchRot9 convert (src %ubpp -> dst "
-                     "%ubpp) not modelled — skipped\n",
-                     BLIT_FETCH_BPP(dpu_r(s, BLIT_FR9_SRCBUFATTR0)), dbpp);
-        }
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit FetchRot9 convert (src "
+                      "%ubpp -> dst %ubpp) not modelled - skipped\n",
+                      BLIT_FETCH_BPP(dpu_r(s, BLIT_FR9_SRCBUFATTR0)), dbpp);
         return;
     }
     raw = g_malloc((size_t)fw * 4);
@@ -2163,7 +2161,7 @@ static bool blit_yuv_store_init(IMX95DPUState *s, BlitYuvStore *st,
     *st = (BlitYuvStore){ .w = w, .ns = (w + 1) / 2,
                           .packed = (ctl >> 18) & 1,
                           .swap = ((ctl >> 18) & 3) == 3 };
-    if ((ctl >> 20) & 3) {
+    if (((ctl >> 20) & 3) != 1) {
         qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit YUV422 downsampling mode "
                       "%u (only 1, linear co-aligned, is modelled)\n",
                       (ctl >> 20) & 3);
@@ -2172,10 +2170,8 @@ static bool blit_yuv_store_init(IMX95DPUState *s, BlitYuvStore *st,
         st->used[p] = blit_yuv_plane(s, p, &st->pl[p]);
     }
     if (!st->used[0]) {
-        if (s->trace) {
-            qemu_log("imx95-dpu: blit YUV destination not modelled — "
-                     "skipped\n");
-        }
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit YUV destination without "
+                      "a luma plane not modelled - skipped\n");
         return false;
     }
     st->spx = g_new(BlitPix, w);
@@ -2593,6 +2589,14 @@ static void imx95_blit_run(IMX95DPUState *s)
 
     imx95_blit_frame_size(s, &w, &h);
 
+    if (copy && ((src_yuv && ((sprop >> 17) & 3) != 2) ||
+                 (dst_yuv &&
+                  ((dpu_r(s, BLIT_STORE9_CONTROL) >> 16) & 3) != 2))) {
+        qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit YUV conversion mode other "
+                      "than full-range BT.601 not modelled - converted as "
+                      "BT.601\n");
+    }
+
     /* 64bpp is only a fill target (see the fill path below). */
     if (dbase == 0 || w == 0 || h == 0 || dbytes == 0 || dbytes > 8 ||
         (dbytes > 4 && copy)) {
@@ -2642,11 +2646,9 @@ static void imx95_blit_run(IMX95DPUState *s)
         scale = sw != w || sh != h;
 
         if (!rgb && !yuv && BLIT_FETCH_BPP(sattr) != dbpp) {
-            if (s->trace) {
-                qemu_log("imx95-dpu: blit format-convert (src %ubpp -> dst "
-                         "%ubpp) not modelled — skipped\n",
-                         BLIT_FETCH_BPP(sattr), dbpp);
-            }
+            qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit format-convert (src "
+                          "%ubpp -> dst %ubpp) not modelled - skipped\n",
+                          BLIT_FETCH_BPP(sattr), dbpp);
             return;
         }
         if (scale) {
@@ -2655,12 +2657,16 @@ static void imx95_blit_run(IMX95DPUState *s)
              * source rect to the destination rect (imx95_blit_scale()).
              */
             if (!scaler_on || !(rgb || yuv)) {
-                if (s->trace) {
-                    qemu_log("imx95-dpu: blit unsupported transform "
-                             "(src %ux%u -> dst %ux%u, scaler %s)\n",
-                             sw, sh, w, h, scaler_on ? "on" : "off");
-                }
+                qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit transform (src "
+                              "%ux%u -> dst %ux%u, scaler %s) not modelled - "
+                              "skipped\n", sw, sh, w, h,
+                              scaler_on ? "on" : "off");
                 return;
+            }
+            if (blend) {
+                qemu_log_mask(LOG_UNIMP, "imx95-dpu: blend combined with "
+                              "scaling not modelled - scaled without "
+                              "blending\n");
             }
             if (imx95_blit_scale(s, &sfmt, &dfmt, sw, sh, w, h, dbase,
                                  dstride, dst_yuv) && s->trace) {
@@ -2689,10 +2695,8 @@ static void imx95_blit_run(IMX95DPUState *s)
             uint32_t dn = dfmt.bpp / 8;
 
             if (!rgb) {
-                if (s->trace) {
-                    qemu_log("imx95-dpu: blit blend of a non-RGB format "
-                             "not modelled — skipped\n");
-                }
+                qemu_log_mask(LOG_UNIMP, "imx95-dpu: blit blend of a non-RGB "
+                              "format not modelled - skipped\n");
                 return;
             }
             raw = g_malloc((size_t)w * 4);
