@@ -33,6 +33,8 @@
 #include "hw/sd/sdhci.h"
 #include "hw/net/flexcan.h"
 #include "hw/net/fsl_enetc.h"
+#include "hw/net/imx95_netc_ierb.h"
+#include "hw/pci-host/imx95_msi_remap.h"
 #include "hw/usb/chipidea.h"
 #include "hw/usb/hcd-dwc3.h"
 #include "hw/dma/imx95_edma.h"
@@ -362,6 +364,10 @@ struct FslImx95State {
     /* NETC integrated-endpoint ECAM PCIe bus (v2.x; ENETC MACs attach here). */
     PCIBus                 *netc_pcie_bus;
     PCIDevice              *enetc[FSL_IMX95_NUM_ENETC];
+    /* NETC IERB (LDIDs) and the MSI DeviceID remap for the NETC DMA. */
+    IMX95NetcIerb          *netc_ierb;
+    IMX95MSIRemap           netc_msi;
+    AddressSpace            netc_dma_as;
     DeviceState            *wdog2;
     DeviceState            *wdog3;
     /* M33 XCACHE controllers (PC @0x44400000, PS @0x44400800). */
