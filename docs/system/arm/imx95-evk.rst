@@ -430,8 +430,16 @@ and survive an ext4 mkfs, mount and sync; ``tests/sd-emmc/run.sh`` writes a
 2 MiB pattern to each raw device through the stock ``sdhci-esdhc-imx`` driver,
 reads it back after dropping caches, and confirms it reached the backing image.
 
-The three NETC ENETC ports bring up ``eth0`` / ``eth1`` (1G) and ``eth2``
-(10G); attach a host backend with ``-nic`` / ``-netdev``.
+The NETC ENETC ports work with the stock device tree, with no ``msi-map``
+or ``iommu-map`` rewriting: ENETC0 (1G) and ENETC2 (10G, through the modelled
+EMDIO and AQR113C) link up and pass traffic. Attach a host backend to each with
+``-nic``. The SoC's MSI glue builds the ITS DeviceID as
+``(controller ID << 6) | stream ID`` and not from the PCI requester ID; the
+machine applies that for the NETC functions (stream ID ``0x20 | LDID``, LDID
+from the IERB at ``0x4cde0000``) and for the two HSIO PCIe controllers (stream
+ID from the requester-ID LUT the Linux driver programs). The network and PCIe
+drivers start about 10 s after the rest of the system, because the SMMU is not
+modelled and ``iommu-map`` makes them wait out the deferred-probe timeout.
 
 Reset
 -----

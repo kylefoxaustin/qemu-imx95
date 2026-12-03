@@ -431,7 +431,8 @@ at P1.**
 - `tests/interconnect-imx95/run-eth.sh` + `run-uart.sh` — two-instance byte-exact
   I/O over ENETC + LPUART (directive #5). **The gold standard for "the I/O
   actually works."**
-- `tests/netc/patch-dtb.py` — fixed-link + identity msi-map so ENETC probes.
+- `tests/netc/patch-dtb.py` — fixed-link ports (the stock `msi-map` works: the
+  model applies the NETC MSI DeviceID mapping).
 - `tests/full-stack/run.sh` — one-boot coexistence gate (caught 2 bugs by running
   everything together; vermagic gotcha lives here).
 - `tests/code-sweep/` — manifest-driven: builds + runs *real third-party code* on

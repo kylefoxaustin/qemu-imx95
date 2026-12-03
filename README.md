@@ -429,7 +429,9 @@ working host data path yet):
   `virtio-9p-pci` device's driver binds, MSI-X is delivered through the GICv3
   ITS, the endpoint DMAs its virtqueue out of guest RAM, and a 9p mount over the
   PCIe device reads a host file in the guest (`tests/pcie-9p/`, with the dtb's
-  SMMU `iommu-map` stripped and `msi-map` made identity, like the USB3 path).
+  stock dtb: the model applies the SoC's MSI DeviceID mapping through the
+  controller's requester-ID LUT; the `iommu-map` stays and costs a 10 s
+  deferred-probe wait).
   **Both** general-purpose controllers are modelled: pcie0 (@0x4c300000, PCI
   domain 0) and pcie1 (@0x4c380000, domain 1) are independent instances of the
   same host with distinct bus names (`imx95-pcie` / `imx95-pcie1`), and they

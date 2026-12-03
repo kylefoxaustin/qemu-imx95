@@ -328,9 +328,18 @@ stack). This runs on **both** the 19×19 EVK and 15×15 FRDM device trees — th
 same QEMU machine, only `-dtb` differs — exercising SoC-model generality that
 single-board validation can't. The test DTB is patched
 (`tests/netc/patch-dtb.py`) to enable both ports as `fixed-link`, drop the
-absent efuse MAC, and rewrite the `msi-map` to identity (QEMU's ITS uses the
-PCI requester-ID as the DeviceID). The PFs attach to `-nic` backends (not bare
-`-netdev`).
+absent efuse MAC. The `msi-map` is no longer rewritten: QEMU's ITS uses the
+PCI requester ID as the DeviceID, but on silicon the NETC MSI glue forms
+`(1 << 6) | 0x20 | LDID` (LDID from the IERB, modelled by `imx95.netc-ierb` at
+`0x4cde0000`), and the model applies that mapping
+(`hw/pci-host/imx95_msi_remap.c`), so the stock DT's `0x60..0x67` DeviceIDs
+match. The stock device tree needs no patch for ENETC0 (1G) and ENETC2 (10G):
+both link up and pass traffic over `-nic user`; the patch is only needed for
+ENETC1, which has no PHY on the EVK. The PFs attach to `-nic` backends (not
+bare `-netdev`). The FRDM tree's two 1G ports sit on EMDIO PHY addresses 1 and
+2 (both answered); its PHY `reset-gpios` point at a PCAL6524 expander that is
+not modelled, so `fsl_enetc_mdio` stays in deferred probe and the FRDM ports
+do not attach to a PHY yet.
 
 **Third port (ENETC2 / 10G) — done, two ways (v2.1.0 fixed-link, v2.4.0 real
 chain).** The EVK's second physical port is ENETC2 (`ethernet@10,0`, devfn
@@ -518,15 +527,13 @@ recorded here so the scope is explicit rather than surprising.
   renderer needs (no GPU), so the Wayland `g2d` test must use the `wl_shm` path;
   and the non-NV12 YUV formats (I420/YV12/...) are not modelled.
 
-- **OCOTP fuse nvmem — MAC via DT workaround (ELE-gated).** The FSB fuse shadow
-  is seeded with real NXP-OUI MACs, but the `fsl,imx95-ocotp` nvmem driver
-  hard-defers on `imx_get_se_data_info()`, which needs the EdgeLock (`fsl-se`)
-  secure-enclave driver to fully probe. That probe is a multi-step ELE exchange
-  (SoC info + FW version + `imem_state` + `soc_device_register` + an SE-firmware
-  authenticate path) against an ELE responder that is a deliberate v0.1 stub. So
-  the ENETC MAC is supplied via a `local-mac-address` DT patch in the test
-  harnesses instead of resolving from the efuse nvmem cell. Closing this means a
-  real ELE bring-up to remove a clean, universal workaround — low ROI, deferred.
+- **OCOTP fuse nvmem — MAC comes from `-nic`, not the efuse.** The FSB fuse
+  shadow is seeded with real NXP-OUI MACs, but the `fsl,imx95-ocotp` nvmem cell
+  is not what the ENETC ports use: the secure-enclave interface (`hsm0`) now
+  probes against the ELE responder stub, and the ENETC MAC is the one of the
+  `-nic` backend. The stock device tree therefore works without a
+  `local-mac-address` patch. The ELE responder is still a stub for everything
+  beyond the exchanges the probe needs (see the `READ_FUSE` entry above).
 
 - **Audio SAI capture — no codec ADC route (shared with i.MX91).** Playback
   (WM8962/SAI3) and PDM capture (MICFIL) work end-to-end; **SAI RX capture** does
