@@ -66,19 +66,21 @@
 #define APP_PE0_GEN_CTRL_3              0x1058
 #define APP_PCIE_LTSSM_EN               BIT(0)
 /*
- * Requester-ID -> stream-ID LUT (used for MSI/SMMU). The driver adds one entry
- * per enumerated requester-ID: it arms an index by writing ACSCTRL (low 5 bits
- * = index, RWA bit just selects read mode), reads DATA1 and skips the entry if
- * VLD (BIT31) is set, else fills DATA1/DATA2 and commits with ACSCTRL=index.
- * A flat register window makes every index read back the last DATA1 written
- * (VLD set), so the driver sees the whole 32-entry table as used after the
- * first device and bails ("All lut already used") - leaving every endpoint
- * without a stream-ID, so no MSI and no driver binds. Model it as an indexed
- * table: ACSCTRL latches the index, DATA1/DATA2 read/write that entry.
+ * Requester-ID -> stream-ID LUT (MSI DeviceID, SMMU stream ID). 32 entries,
+ * reached through an indirect interface (Linux imx_pcie_add_lut()):
+ *   ACSCTRL: ENLOC [4:0] selects an entry. A write with RWA (bit 16) set
+ *            loads that entry into DATA1/DATA2 for reading; a write with RWA
+ *            clear stores DATA1/DATA2 into it.
+ *   DATA1:   VLD bit 31, DAC_ID [10:8], STREAM_ID [5:0].
+ *   DATA2:   REQID [31:16], MASK [15:0]; an entry matches a requester ID if
+ *            VLD is set and ((rid ^ REQID) & MASK) == 0.
  */
 #define APP_PE0_LUT_ACSCTRL             0x1008
-#define APP_PE0_LUT_ENLOC              0x1f        /* index, bits [4:0] */
+#define APP_PE0_LUT_RWA                 BIT(16)
+#define APP_PE0_LUT_ENLOC               0x1f        /* index, bits [4:0] */
 #define APP_PE0_LUT_DATA1               0x100c
+#define APP_PE0_LUT_VLD                 BIT(31)
+#define APP_PE0_LUT_STREAM_ID           0x3f        /* bits [5:0] */
 #define APP_PE0_LUT_DATA2               0x1010
 
 /* Unrolled iATU region register offsets (within a (dir,index) sub-block). */
@@ -419,12 +421,12 @@ static uint64_t imx95_pcie_glue_read(void *opaque, hwaddr offset, unsigned size)
     if (offset == APP_PHY_MPLLA_CTRL) {
         val |= APP_PHY_MPLL_STATE;      /* PHY PLL is always locked here */
     }
-    /* LUT data registers read the currently-latched entry. */
+    /* The LUT data registers are the staging pair. */
     if (offset == APP_PE0_LUT_DATA1) {
-        return host->lut_data1[host->lut_index];
+        return host->lut_stage1;
     }
     if (offset == APP_PE0_LUT_DATA2) {
-        return host->lut_data2[host->lut_index];
+        return host->lut_stage2;
     }
     return val;
 }
@@ -441,13 +443,19 @@ static void imx95_pcie_glue_write(void *opaque, hwaddr offset, uint64_t val,
     if (offset == APP_PE0_GEN_CTRL_3) {
         host->ltssm_en = !!(val & APP_PCIE_LTSSM_EN);
     }
-    /* LUT: ACSCTRL latches the index; DATA1/DATA2 fill the latched entry. */
     if (offset == APP_PE0_LUT_ACSCTRL) {
         host->lut_index = val & APP_PE0_LUT_ENLOC;
+        if (val & APP_PE0_LUT_RWA) {
+            host->lut_stage1 = host->lut_data1[host->lut_index];
+            host->lut_stage2 = host->lut_data2[host->lut_index];
+        } else {
+            host->lut_data1[host->lut_index] = host->lut_stage1;
+            host->lut_data2[host->lut_index] = host->lut_stage2;
+        }
     } else if (offset == APP_PE0_LUT_DATA1) {
-        host->lut_data1[host->lut_index] = val;
+        host->lut_stage1 = val;
     } else if (offset == APP_PE0_LUT_DATA2) {
-        host->lut_data2[host->lut_index] = val;
+        host->lut_stage2 = val;
     }
 }
 
@@ -458,6 +466,29 @@ static const MemoryRegionOps imx95_pcie_glue_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/*
+ * MSI DeviceID for a requester ID: the LUT supplies the 6-bit stream ID, and
+ * the MSI glue puts the controller ID in front of it (Linux pci-imx6.c,
+ * imx_pcie_add_lut_by_rid()).
+ */
+static bool imx95_pcie_msi_map(void *opaque, uint16_t rid, uint32_t *devid)
+{
+    IMX95PCIEHost *host = opaque;
+    int i;
+
+    for (i = 0; i < IMX95_PCIE_LUT_ENTRIES; i++) {
+        uint32_t d1 = host->lut_data1[i];
+        uint32_t d2 = host->lut_data2[i];
+
+        if ((d1 & APP_PE0_LUT_VLD) &&
+            !((rid ^ (d2 >> 16)) & (d2 & 0xffff))) {
+            *devid = (host->msi_ctrl_id << 6) | (d1 & APP_PE0_LUT_STREAM_ID);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ---- realize ---------------------------------------------------------- */
 
 static void imx95_pcie_root_realize(PCIDevice *dev, Error **errp)
@@ -465,6 +496,9 @@ static void imx95_pcie_root_realize(PCIDevice *dev, Error **errp)
     IMX95PCIERoot *root = IMX95_PCIE_ROOT(dev);
     IMX95PCIEHost *host = imx95_pcie_root_to_host(root);
     MemoryRegion *host_mem = get_system_memory();
+    /* Inbound (PCI -> CPU) windows alias this: sysmem plus the MSI doorbell. */
+    MemoryRegion *upstream = host->msi_its_frame ?
+        imx95_msi_remap_upstream(&host->msi) : host_mem;
     PCIBridge *br = PCI_BRIDGE(dev);
     const hwaddr dummy_offset = 0;
     const uint64_t dummy_size = 4;
@@ -490,7 +524,7 @@ static void imx95_pcie_root_realize(PCIDevice *dev, Error **errp)
         vp->limit = UINT32_MAX;
         mem = &vp->mem;
         name = g_strdup_printf("imx95-pcie inbound %zu", i);
-        memory_region_init_alias(mem, OBJECT(root), name, host_mem,
+        memory_region_init_alias(mem, OBJECT(root), name, upstream,
                                  dummy_offset, dummy_size);
         /*
          * Higher priority than the PCI memory window (added at the default
@@ -605,6 +639,17 @@ static void imx95_pcie_host_realize(DeviceState *dev, Error **errp)
                        "imx95-pcie-dma");
     pci_setup_iommu(pci->bus, &imx95_pcie_iommu_ops, s);
 
+    if (s->msi_its_frame) {
+        /*
+         * The inbound windows alias this container, not system memory: it is
+         * system memory with the ITS doorbell rewritten to the mapped
+         * DeviceID.
+         */
+        imx95_msi_remap_init(&s->msi, OBJECT(s),
+                             s->bus_name ? s->bus_name : "imx95-pcie",
+                             s->msi_its_frame, imx95_pcie_msi_map, s);
+    }
+
     qdev_realize(DEVICE(&s->root), BUS(pci->bus), &error_fatal);
 }
 
@@ -643,6 +688,26 @@ static void imx95_pcie_root_class_init(ObjectClass *klass, const void *data)
 static const Property imx95_pcie_host_props[] = {
     DEFINE_PROP_STRING("bus-name", IMX95PCIEHost, bus_name),
     DEFINE_PROP_UINT32("domain-nr", IMX95PCIEHost, domain_nr, 0),
+    DEFINE_PROP_UINT32("msi-ctrl-id", IMX95PCIEHost, msi_ctrl_id, 0),
+    DEFINE_PROP_UINT64("msi-its-frame", IMX95PCIEHost, msi_its_frame, 0),
+};
+
+static const VMStateDescription vmstate_imx95_pcie_host = {
+    .name = "imx95-pcie-host",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(glue_regs, IMX95PCIEHost, IMX95_PCIE_GLUE_REGS),
+        VMSTATE_BOOL(ltssm_en, IMX95PCIEHost),
+        VMSTATE_UINT32_ARRAY(lut_data1, IMX95PCIEHost,
+                             IMX95_PCIE_LUT_ENTRIES),
+        VMSTATE_UINT32_ARRAY(lut_data2, IMX95PCIEHost,
+                             IMX95_PCIE_LUT_ENTRIES),
+        VMSTATE_UINT32(lut_index, IMX95PCIEHost),
+        VMSTATE_UINT32(lut_stage1, IMX95PCIEHost),
+        VMSTATE_UINT32(lut_stage2, IMX95PCIEHost),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static void imx95_pcie_host_class_init(ObjectClass *klass, const void *data)
@@ -654,6 +719,7 @@ static void imx95_pcie_host_class_init(ObjectClass *klass, const void *data)
     dc->realize = imx95_pcie_host_realize;
     dc->fw_name = "pci";
     device_class_set_props(dc, imx95_pcie_host_props);
+    dc->vmsd = &vmstate_imx95_pcie_host;
 }
 
 static const TypeInfo imx95_pcie_types[] = {

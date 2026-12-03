@@ -17,7 +17,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMX95NetcIerb, IMX95_NETC_IERB)
 
 #define IMX95_NETC_IERB_SIZE        0x10000
 
-/* Function auxiliary registers (i.MX 95 RM, NETC IERB register descriptions). */
+/* Function auxiliary registers (i.MX 95 RM, NETC IERB registers) */
 #define IMX95_IERB_EMDIOFAUXR       0x344
 #define IMX95_IERB_T0FAUXR          0x444
 #define IMX95_IERB_EFAUXR(n)        (0x3044 + 0x100 * (n))

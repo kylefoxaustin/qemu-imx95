@@ -3679,9 +3679,10 @@ static void fsl_imx95_realize(DeviceState *dev, Error **errp)
             int irq_base;
             const char *bus_name;
             uint32_t domain;
+            uint32_t msi_ctrl_id;       /* MSI glue controller ID */
         } pcie_cfg[] = {
-            { 0x4c300000, 0x4c360000, 0x4c340000, 306, "imx95-pcie",  0 },
-            { 0x4c380000, 0x4c3e0000, 0x4c3c0000, 312, "imx95-pcie1", 1 },
+            { 0x4c300000, 0x4c360000, 0x4c340000, 306, "imx95-pcie",  0, 0 },
+            { 0x4c380000, 0x4c3e0000, 0x4c3c0000, 312, "imx95-pcie1", 1, 2 },
         };
         int n, pin;
 
@@ -3691,6 +3692,11 @@ static void fsl_imx95_realize(DeviceState *dev, Error **errp)
 
             qdev_prop_set_string(pcie, "bus-name", pcie_cfg[n].bus_name);
             qdev_prop_set_uint32(pcie, "domain-nr", pcie_cfg[n].domain);
+            qdev_prop_set_uint32(pcie, "msi-ctrl-id",
+                                 pcie_cfg[n].msi_ctrl_id);
+            qdev_prop_set_uint64(pcie, "msi-its-frame",
+                                 fsl_imx95_memmap[FSL_IMX95_GIC_ITS].addr +
+                                 ITS_CONTROL_SIZE);
             if (!sysbus_realize_and_unref(psbd, errp)) {
                 return;
             }
